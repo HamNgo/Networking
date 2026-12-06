@@ -1,0 +1,649 @@
+package netchat.server;
+
+import netchat.common.NetUtil;
+import netchat.common.PinnedRmiClientSocketFactory;
+import netchat.common.Protocol;
+import netchat.common.TlsSupport;
+
+import javax.net.ssl.SSLServerSocket;
+import javax.net.ssl.SSLServerSocketFactory;
+import java.io.File;
+import java.io.IOException;
+import java.net.Socket;
+import java.rmi.registry.LocateRegistry;
+import java.rmi.registry.Registry;
+import java.rmi.server.RMIClientSocketFactory;
+import java.rmi.server.RMIServerSocketFactory;
+import java.sql.SQLException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Pattern;
+
+/**
+ * Entry point of the server. Owns the shared state (online users, history)
+ * and starts every network service:
+ * TCP chat, UDP discovery, multicast announcer, HTTP dashboard and RMI admin.
+ * Accounts and chat history are stored in SQLite (see {@link Database}).
+ */
+public class ChatServer {
+    private static final Pattern NAME = Pattern.compile("[A-Za-z0-9_]{2,16}");
+    /** Room names: letters (any language), digits and . _ - + ! ~ ( ), 2-24 characters, starting with a letter or digit. No spaces, commas or colons: the protocol uses them. */
+    private static final Pattern ROOM = Pattern.compile("[\\p{L}\\p{N}][\\p{L}\\p{N}._\\-+!~()]{1,23}");
+    static final String ROOM_RULE = "Invalid room name (2-24 characters: letters, digits and . _ - + ! ~ ( ), starting with a letter or digit)";
+    private static final Set<String> RESERVED = Set.of("web", "admin", "server", "system", "root");
+    private static final int HISTORY_LIMIT = 100;
+    private static final int HISTORY_ON_JOIN = 10;
+    private static final int MAX_ROOMS = 100;
+
+    /** The room every user starts in. */
+    public static final String LOBBY = "lobby";
+
+    /** What happened to a private message. */
+    public enum PmResult { DELIVERED, QUEUED, NO_SUCH_USER, MAILBOX_FULL, ERROR }
+
+    private final ConcurrentHashMap<String, ChatUser> users = new ConcurrentHashMap<>();
+    private final Map<String, Deque<ChatMessage>> histories = new HashMap<>(); // per room, guarded by itself
+    private final Set<String> knownRooms = ConcurrentHashMap.newKeySet(); // public rooms
+    private final PrivateRooms privateRooms;
+    private final Map<String, String> publicOwners = new ConcurrentHashMap<>(); // public room -> creator (older rooms have none)
+    private final AtomicLong totalConnections = new AtomicLong();
+    private final AtomicLong totalMessages = new AtomicLong();
+    private final long startedAt = System.currentTimeMillis();
+    private final ExecutorService pool = Executors.newCachedThreadPool();
+    private final MulticastAnnouncer announcer = new MulticastAnnouncer();
+    private final int tcpPort;
+    private final Database db;
+    private final AdminAuth adminAuth;
+    private final FileTransferManager files = new FileTransferManager(this);
+    private final ApiService api = new ApiService(this);
+    private Registry rmiRegistry; // keep a reference so the registry is not garbage collected
+
+    public ChatServer(int tcpPort, Database db, boolean resetAdminPassword) throws SQLException {
+        this.tcpPort = tcpPort;
+        this.db = db;
+        this.adminAuth = new AdminAuth(db, resetAdminPassword);
+        this.privateRooms = new PrivateRooms(db);
+        knownRooms.add(LOBBY);
+        for (String r : db.roomsWithHistory()) { // rooms and their history survive a restart
+            if (!privateRooms.exists(r)) knownRooms.add(r);
+        }
+        publicOwners.putAll(db.loadPublicRooms());
+        knownRooms.addAll(publicOwners.keySet()); // also rooms that have an owner but no message yet
+    }
+
+    ApiService api() {
+        return api;
+    }
+
+    AdminAuth adminAuth() {
+        return adminAuth;
+    }
+
+    public static boolean validName(String name) {
+        return NAME.matcher(name).matches();
+    }
+
+    public static boolean validRoom(String name) {
+        return ROOM.matcher(name).matches();
+    }
+
+    /** Names that only the server itself may use (for example the "web" sender of the HTTP API). */
+    public static boolean isReserved(String name) {
+        return RESERVED.contains(name.toLowerCase(java.util.Locale.ROOT));
+    }
+
+    // ---- accounts --------------------------------------------------------
+
+    public static final int MIN_PASSWORD = 6;
+    public static final int MAX_PASSWORD = 64;
+
+    /** Why this name and password cannot be used for a new account, or null if they are fine. */
+    static String registrationProblem(String name, String password) {
+        if (!validName(name)) return "Invalid name (2-16 letters, digits or underscore)";
+        if (isReserved(name)) return "That name is reserved";
+        if (password.length() < MIN_PASSWORD || password.length() > MAX_PASSWORD)
+            return "Password must be " + MIN_PASSWORD + "-" + MAX_PASSWORD + " characters";
+        return null;
+    }
+
+    String createAccount(String name, String password) throws SQLException {
+        return db.createUser(name, password);
+    }
+
+    String authenticate(String name, String password) throws SQLException {
+        return db.authenticate(name, password);
+    }
+
+    // ---- shared state ----------------------------------------------------
+
+    FileTransferManager files() {
+        return files;
+    }
+
+    /** The connection of an online user, or null. Not case-sensitive, like the accounts themselves. */
+    ChatUser find(String name) {
+        ChatUser exact = users.get(name);
+        if (exact != null) return exact;
+        for (ChatUser h : users.values()) {
+            if (name.equalsIgnoreCase(h.name())) return h;
+        }
+        return null;
+    }
+
+    boolean register(String name, ChatUser handler) {
+        return users.putIfAbsent(name, handler) == null;
+    }
+
+    void unregister(String name, ChatUser handler) {
+        if (users.remove(name, handler)) {
+            db.touchLastSeen(name);
+            systemToRoom(handler.room(), name + " left the chat", null);
+        }
+    }
+
+    private static boolean mentions(String text, String name) {
+        int at = text.indexOf('@');
+        if (at < 0) return false;
+        return java.util.regex.Pattern.compile("(?i)(^|\\W)@" + java.util.regex.Pattern.quote(name) + "(\\W|$)").matcher(text).find();
+    }
+
+    /** A message in the lobby (used by the web API). */
+    public void broadcast(String from, String text) {
+        broadcast(LOBBY, from, text);
+    }
+
+    /** A public message, seen only by the users who are in that room. It is saved in the room's history. */
+    public void broadcast(String room, String from, String text) {
+        totalMessages.incrementAndGet();
+        ChatMessage msg = new ChatMessage(System.currentTimeMillis(), from, text);
+        synchronized (histories) {
+            Deque<ChatMessage> history = historyOf(room); // loads the saved history first, so the new message is not counted twice
+            db.saveMessage(room, msg);
+            history.addLast(msg);
+            while (history.size() > HISTORY_LIMIT) history.removeFirst();
+        }
+        String line = "MSG " + from + " " + text;
+        boolean isPrivate = privateRooms.exists(room);
+        for (ChatUser h : users.values()) {
+            if (h.room().equals(room)) h.send(line);
+            else if (!isPrivate || privateRooms.isMember(room, h.name())) {
+                // for the unread badge and the sound; " m" = this message mentions the user (@name)
+                h.send("ACTIVITY " + room + (mentions(text, h.name()) ? " m" : ""));
+            }
+        }
+    }
+
+    /** Must be called while holding the lock on {@code histories}. Loads a room's history on first use. */
+    private Deque<ChatMessage> historyOf(String room) {
+        Deque<ChatMessage> history = histories.get(room);
+        if (history == null) {
+            history = new ArrayDeque<>();
+            try {
+                history.addAll(db.recentMessages(room, HISTORY_LIMIT));
+            } catch (SQLException e) {
+                NetUtil.log("Could not load history of room " + room + ": " + e.getMessage());
+            }
+            histories.put(room, history);
+        }
+        return history;
+    }
+
+    /**
+     * Private message. If the user is online it is delivered at once; if the account exists but the
+     * user is offline it is stored and delivered at their next login.
+     */
+    public PmResult privateMessage(String from, String to, String text) {
+        ChatUser target = find(to);
+        if (target != null) {
+            totalMessages.incrementAndGet();
+            target.send("PM " + from + " " + text);
+            return PmResult.DELIVERED;
+        }
+        try {
+            String account = db.findAccountName(to);
+            if (account == null) return PmResult.NO_SUCH_USER;
+            if (!db.storeOffline(from, account, text)) return PmResult.MAILBOX_FULL;
+            totalMessages.incrementAndGet();
+            // The user may have logged in while we were storing: do not leave the message waiting for the next login.
+            ChatUser now = find(account);
+            if (now != null) {
+                deliverOffline(now);
+                return PmResult.DELIVERED;
+            }
+            return PmResult.QUEUED;
+        } catch (SQLException e) {
+            NetUtil.log("Database error (private message): " + e.getMessage());
+            return PmResult.ERROR;
+        }
+    }
+
+    /** Hands a user the private messages that arrived while they were offline, and tells the senders. */
+    void deliverOffline(ChatUser user) {
+        try {
+            List<Database.OfflineMessage> waiting = db.takeOffline(user.name());
+            Map<String, Integer> perSender = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            for (Database.OfflineMessage m : waiting) {
+                user.send("OFFLINE " + m.sender() + " " + m.time() + " " + m.body());
+                perSender.merge(m.sender(), 1, Integer::sum);
+            }
+            for (Map.Entry<String, Integer> e : perSender.entrySet()) {
+                ChatUser sender = find(e.getKey());
+                if (sender != null) {
+                    sender.send("SYS " + user.name() + " has received " + e.getValue() + " stored message(s) from you");
+                }
+            }
+        } catch (SQLException e) {
+            NetUtil.log("Database error (offline messages): " + e.getMessage());
+        }
+    }
+
+    public void system(String text) {
+        for (ChatUser h : users.values()) h.send("SYS " + text);
+    }
+
+    /** A system line for the users in one room, except {@code skip} (may be null). */
+    void systemToRoom(String room, String text, ChatUser skip) {
+        for (ChatUser h : users.values()) {
+            if (h != skip && h.room().equals(room)) h.send("SYS " + text);
+        }
+    }
+
+    // ---- rooms -----------------------------------------------------------
+
+    /** Moves a user to a room (created when first used). Returns an error text, or null on success. */
+    String moveToRoom(ChatUser user, String requested) {
+        String room = requested.toLowerCase(java.util.Locale.ROOT);
+        if (!validRoom(room)) return ROOM_RULE;
+        String old = user.room();
+        if (old.equals(room)) return "You are already in " + room;
+        if (privateRooms.exists(room)) {
+            if (!privateRooms.isMember(room, user.name())) return "That room is private. Ask its owner to invite you.";
+        } else {
+            if (!knownRooms.contains(room) && knownRooms.size() + privateRooms.count() >= MAX_ROOMS) return "Too many rooms (limit " + MAX_ROOMS + ")";
+            if (knownRooms.add(room)) { // a new room: whoever opens it owns it and can delete it later
+                publicOwners.put(room, user.name());
+                db.createPublicRoom(room, user.name());
+            }
+        }
+        systemToRoom(old, user.name() + " left the room", user);
+        user.setRoom(room);
+        user.send("ROOM " + room);
+        sendHistory(user, room);
+        systemToRoom(room, user.name() + " joined the room", user);
+        return null;
+    }
+
+    void sendHistory(ChatUser user, String room) {
+        for (ChatMessage m : recentMessages(room, HISTORY_ON_JOIN)) user.send("HIST " + m.from() + " " + m.text());
+    }
+
+    /** Can this user see the room (and read its messages)? Public rooms: everybody. Private rooms: members. */
+    public boolean canSee(String user, String room) {
+        if (privateRooms.exists(room)) return privateRooms.isMember(room, user);
+        return knownRooms.contains(room);
+    }
+
+    /** Every public room with the number of users in it, for example {@code lobby:2,dev:0}. */
+    public String roomsLine() {
+        return roomsLine(null);
+    }
+
+    /**
+     * The rooms one user can see, as {@code name:users} items; a private room has a third part: {@code p}
+     * (private) and {@code o} when this user owns it, for example {@code lobby:2,dev:0,secret:1:po}.
+     * With {@code viewer} null only the public rooms are listed.
+     */
+    public String roomsLine(String viewer) {
+        Map<String, Integer> counts = new TreeMap<>();
+        for (String r : knownRooms) counts.put(r, 0);
+        List<String> mine = viewer == null ? List.of() : privateRooms.roomsOf(viewer);
+        for (String r : mine) counts.put(r, 0);
+        for (ChatUser h : users.values()) {
+            if (counts.containsKey(h.room())) counts.merge(h.room(), 1, Integer::sum);
+        }
+        StringBuilder sb = new StringBuilder();
+        counts.forEach((r, n) -> {
+            if (sb.length() > 0) sb.append(',');
+            sb.append(r).append(':').append(n);
+            if (mine.contains(r)) sb.append(privateRooms.isOwner(r, viewer) ? ":po" : ":p");
+            else if (viewer != null && viewer.equalsIgnoreCase(publicOwners.get(r))) sb.append(":o");
+        });
+        return sb.toString();
+    }
+
+    // ---- private rooms ---------------------------------------------------
+
+    /** Creates a private room owned by the user and moves them into it. Returns an error text, or null. */
+    String createPrivateRoom(ChatUser user, String requested) {
+        String room = requested.toLowerCase(java.util.Locale.ROOT);
+        if (!validRoom(room)) return ROOM_RULE;
+        if (knownRooms.contains(room) || privateRooms.exists(room)) return "A room with that name already exists";
+        if (knownRooms.size() + privateRooms.count() >= MAX_ROOMS) return "Too many rooms (limit " + MAX_ROOMS + ")";
+        privateRooms.create(room, user.name());
+        user.send("SYS Private room #" + room + " created. Invite people with /invite <name>");
+        return moveToRoom(user, room);
+    }
+
+    /** The room an owner-only command is about: the one named, or the user's current room. Returns an error text through {@code error[0]}. */
+    private String ownedRoom(ChatUser user, String roomArg, String[] error) {
+        String room = roomArg == null || roomArg.isBlank() ? user.room() : roomArg.toLowerCase(java.util.Locale.ROOT);
+        if (!privateRooms.exists(room)) {
+            error[0] = "#" + room + " is not a private room";
+        } else if (!privateRooms.isOwner(room, user.name())) {
+            error[0] = "Only the owner of #" + room + " can do that (it is " + privateRooms.owner(room) + ")";
+        }
+        return room;
+    }
+
+    /** The owner adds somebody (online or not) to a private room. Returns an error text, or null. */
+    String invite(ChatUser by, String user, String roomArg) {
+        String[] error = {null};
+        String room = ownedRoom(by, roomArg, error);
+        if (error[0] != null) return error[0];
+        String account;
+        try {
+            account = db.findAccountName(user);
+        } catch (SQLException e) {
+            NetUtil.log("Database error (invite): " + e.getMessage());
+            return "Server error, try again later";
+        }
+        if (account == null) return "No such user: " + user;
+        String problem = privateRooms.add(room, account);
+        if (problem != null) return problem;
+        systemToRoom(room, account + " was added to the room by " + by.name(), null);
+        String hint = by.name() + " added you to the private room #" + room + ". Join it with /join " + room;
+        ChatUser target = find(account);
+        if (target != null) {
+            target.send("SYS " + hint);
+        } else {
+            try {
+                db.storeOffline(by.name(), account, hint); // they will read it at their next login (ignored if their mailbox is full)
+            } catch (SQLException e) {
+                NetUtil.log("Database error (invite note): " + e.getMessage());
+            }
+        }
+        return null;
+    }
+
+    /** The owner removes a member. Returns an error text, or null. */
+    String removeFromRoom(ChatUser by, String user, String roomArg) {
+        String[] error = {null};
+        String room = ownedRoom(by, roomArg, error);
+        if (error[0] != null) return error[0];
+        String member = privateRooms.memberName(room, user);
+        if (member == null) return user + " is not a member of #" + room;
+        if (member.equalsIgnoreCase(by.name())) return "You own this room. Use /leaveroom to leave it";
+        privateRooms.leave(room, member);
+        ChatUser target = find(member);
+        if (target != null) {
+            if (target.room().equals(room)) moveToRoom(target, LOBBY);
+            target.send("SYS " + by.name() + " removed you from the private room #" + room);
+        }
+        systemToRoom(room, member + " was removed from the room", null);
+        return null;
+    }
+
+    /** The user leaves a private room for good. Returns an error text, or null. */
+    String leavePrivateRoom(ChatUser user, String roomArg) {
+        String room = roomArg == null || roomArg.isBlank() ? user.room() : roomArg.toLowerCase(java.util.Locale.ROOT);
+        if (!privateRooms.exists(room)) return "#" + room + " is not a private room (use /leave to go back to the lobby)";
+        if (!privateRooms.isMember(room, user.name())) return "You are not a member of #" + room;
+        if (user.room().equals(room)) moveToRoom(user, LOBBY);
+        afterLeaving(room, user.name(), privateRooms.leave(room, user.name()), "left the room for good");
+        user.send("SYS You left the private room #" + room);
+        return null;
+    }
+
+    private void afterLeaving(String room, String name, PrivateRooms.Left result, String what) {
+        if (result.roomDeleted()) {
+            synchronized (histories) {
+                histories.remove(room);
+            }
+            return;
+        }
+        systemToRoom(room, name + " " + what, null);
+        if (result.newOwner() != null) systemToRoom(room, result.newOwner() + " is now the owner of the room", null);
+    }
+
+    /** The members of a room as {@code MEMBERS room owner a,b,c} (a public room has no owner: "-"). Returns an error text through the array. */
+    String membersLine(ChatUser user, String roomArg, String[] error) {
+        String room = roomArg == null || roomArg.isBlank() ? user.room() : roomArg.toLowerCase(java.util.Locale.ROOT);
+        if (!privateRooms.exists(room)) return "MEMBERS " + room + " - ";
+        if (!privateRooms.isMember(room, user.name())) {
+            error[0] = "You are not a member of #" + room;
+            return null;
+        }
+        return "MEMBERS " + room + " " + privateRooms.owner(room) + " " + String.join(",", privateRooms.members(room));
+    }
+
+    /** The owner deletes a room (public or private) with all its messages; people in it go to the lobby. Returns an error text, or null. */
+    String deleteRoom(ChatUser by, String roomArg) {
+        String room = roomArg == null || roomArg.isBlank() ? by.room() : roomArg.toLowerCase(java.util.Locale.ROOT);
+        if (room.equals(LOBBY)) return "The lobby cannot be deleted";
+        boolean isPrivate = privateRooms.exists(room);
+        if (!isPrivate && !knownRooms.contains(room)) return "No such room: " + room;
+        String owner = isPrivate ? privateRooms.owner(room) : publicOwners.get(room);
+        if (owner == null) return "#" + room + " has no owner. Only an admin can delete it (admin console: delroom " + room + ")";
+        if (!owner.equalsIgnoreCase(by.name())) return "Only the owner of #" + room + " can delete it (it is " + owner + ")";
+        removeRoom(room, by.name());
+        return null;
+    }
+
+    /** Admin: deletes any room except the lobby. Returns false if there is no such room. */
+    public boolean deleteRoomAsAdmin(String roomName) {
+        String room = roomName.toLowerCase(java.util.Locale.ROOT);
+        if (room.equals(LOBBY) || !(privateRooms.exists(room) || knownRooms.contains(room))) return false;
+        removeRoom(room, "an admin");
+        return true;
+    }
+
+    private void removeRoom(String room, String by) {
+        List<String> memberNames = privateRooms.delete(room); // empty for a public room
+        knownRooms.remove(room);
+        if (publicOwners.remove(room) != null) db.removePublicOwner(room);
+        db.deleteRoom(room); // also its messages
+        synchronized (histories) {
+            histories.remove(room);
+        }
+        for (ChatUser u : new ArrayList<>(users.values())) {
+            boolean inside = u.room().equals(room);
+            if (inside) moveToRoom(u, LOBBY);
+            if (inside || memberNames.stream().anyMatch(m -> m.equalsIgnoreCase(u.name()))) {
+                u.send("SYS #" + room + " was deleted by " + by);
+            }
+        }
+        NetUtil.log("Room deleted: " + room + " by " + by);
+    }
+
+    /** Accounts that are not online, with the time they were last online: {@code name:millis,...} (0 = never). */
+    String accountsLine() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            for (Database.AccountInfo a : db.accounts(500)) {
+                if (find(a.name()) != null) continue;
+                if (sb.length() > 0) sb.append(',');
+                sb.append(a.name()).append(':').append(a.lastSeen());
+            }
+        } catch (SQLException e) {
+            NetUtil.log("Database error (accounts): " + e.getMessage());
+        }
+        return sb.toString();
+    }
+
+    /** Server-wide announcement: UDP multicast first, TCP fallback if multicast is unavailable. */
+    public void announce(String text) {
+        NetUtil.log("Announcement: " + text);
+        if (!announcer.announce(text)) system("[announcement] " + text);
+    }
+
+    public boolean kick(String user, String reason) {
+        ChatUser h = find(user);
+        if (h == null || !users.remove(h.name(), h)) return false; // removed immediately, so listings are consistent
+        NetUtil.log("Kicking " + h.name() + ": " + reason);
+        db.touchLastSeen(h.name());
+        h.kick(reason);
+        system(h.name() + " was removed by an admin: " + reason);
+        return true;
+    }
+
+    /** Deletes the account and disconnects the user if online. Returns false if there was no such account. */
+    public boolean deleteUser(String name) throws SQLException {
+        boolean existed = db.deleteUser(name);
+        if (existed) {
+            NetUtil.log("Account deleted: " + name);
+            for (Map.Entry<String, String> e : new ArrayList<>(publicOwners.entrySet())) {
+                if (e.getValue().equalsIgnoreCase(name) && publicOwners.remove(e.getKey(), e.getValue())) db.removePublicOwner(e.getKey());
+            }
+            for (String room : privateRooms.roomsOf(name)) {
+                afterLeaving(room, name, privateRooms.leave(room, name), "was removed (account deleted)");
+            }
+            kick(name, "your account was deleted by an admin");
+        }
+        return existed;
+    }
+
+    public List<String> onlineUsers() {
+        List<String> names = new ArrayList<>(users.keySet());
+        names.sort(String.CASE_INSENSITIVE_ORDER);
+        return names;
+    }
+
+    /**
+     * Everybody online with their room and kind, as {@code name:room:kind} items (kind u = person at a chat
+     * client, b = program using the REST API), for example {@code alice:lobby:u,robo:lobby:b}.
+     */
+    String presenceLine(String viewer) {
+        List<ChatUser> all = new ArrayList<>(users.values());
+        all.sort((a, b) -> String.CASE_INSENSITIVE_ORDER.compare(a.name(), b.name()));
+        StringBuilder sb = new StringBuilder();
+        for (ChatUser u : all) {
+            if (sb.length() > 0) sb.append(',');
+            // somebody in a private room you are not in is shown with "-" (a real room name can never be "-")
+            boolean hidden = privateRooms.exists(u.room()) && !privateRooms.isMember(u.room(), viewer);
+            sb.append(u.name()).append(':').append(hidden ? "-" : u.room()).append(':').append(u instanceof ApiSession ? 'b' : 'u');
+        }
+        return sb.toString();
+    }
+
+    /** Tells the others in the room that {@code from} is typing. Nothing is stored. */
+    void typing(ChatUser from) {
+        for (ChatUser h : users.values()) {
+            if (h != from && h.room().equals(from.room())) h.send("TYPING " + from.name());
+        }
+    }
+
+    /** Online users of one room. */
+    public List<String> onlineUsers(String room, String viewer) {
+        if (privateRooms.exists(room) && !privateRooms.isMember(room, viewer)) return List.of();
+        List<String> names = new ArrayList<>();
+        for (ChatUser h : users.values()) {
+            if (h.room().equals(room)) names.add(h.name());
+        }
+        names.sort(String.CASE_INSENSITIVE_ORDER);
+        return names;
+    }
+
+    /** The newest messages of the lobby (used by the web API). */
+    public List<ChatMessage> recentMessages(int limit) {
+        return recentMessages(LOBBY, limit);
+    }
+
+    public List<ChatMessage> recentMessages(String room, int limit) {
+        synchronized (histories) {
+            List<ChatMessage> all = new ArrayList<>(historyOf(room));
+            return all.subList(Math.max(0, all.size() - limit), all.size());
+        }
+    }
+
+    public long uptimeSeconds() {
+        return (System.currentTimeMillis() - startedAt) / 1000;
+    }
+
+    public long totalConnections() {
+        return totalConnections.get();
+    }
+
+    public long totalMessages() {
+        return totalMessages.get();
+    }
+
+    public String stats() {
+        return "uptime=" + uptimeSeconds() + "s online=" + users.size()
+                + " connections=" + totalConnections() + " messages=" + totalMessages()
+                + " files=" + files.completedCount()
+                + " rooms=" + (roomsLine().split(",").length + privateRooms.count());
+    }
+
+    // ---- startup ---------------------------------------------------------
+
+    private void startDaemon(Runnable r, String name) {
+        Thread t = new Thread(r, name);
+        t.setDaemon(true);
+        t.start();
+    }
+
+    public void start() throws Exception {
+        startDaemon(new UdpDiscoveryService(tcpPort, Protocol.HTTP_PORT), "udp-discovery");
+        startDaemon(new HttpDashboard(this, Protocol.HTTP_PORT), "http-dashboard");
+
+        try {
+            // The registry and all admin objects share port 1099, over TLS, and need the admin password.
+            RMIClientSocketFactory csf = new PinnedRmiClientSocketFactory();
+            RMIServerSocketFactory ssf = new TlsRmiServerSocketFactory();
+            rmiRegistry = LocateRegistry.createRegistry(Protocol.RMI_PORT, csf, ssf);
+            rmiRegistry.rebind(Protocol.RMI_NAME, new AdminLoginImpl(this, adminAuth, csf, ssf));
+            NetUtil.log("RMI admin service (TLS, password required) bound on port " + Protocol.RMI_PORT);
+        } catch (Exception e) {
+            NetUtil.log("RMI admin service not started: " + e.getMessage());
+        }
+
+        SSLServerSocketFactory tlsFactory = TlsSupport.serverSocketFactory();
+        try (SSLServerSocket serverSocket = (SSLServerSocket) tlsFactory.createServerSocket(tcpPort)) {
+            serverSocket.setEnabledProtocols(TlsSupport.PROTOCOLS);
+            NetUtil.log("TCP chat (TLS) listening on port " + tcpPort);
+            NetUtil.log("Clients need this certificate: " + TlsSupport.certificatePath());
+            while (true) {
+                Socket socket = serverSocket.accept();
+                totalConnections.incrementAndGet();
+                try {
+                    pool.execute(new ClientHandler(this, socket));
+                } catch (IOException e) {
+                    socket.close();
+                }
+            }
+        }
+    }
+
+    /** Usage: ChatServer [--reset-admin-password] [tcpPort] [databaseFile] */
+    public static void main(String[] args) throws Exception {
+        boolean reset = false;
+        List<String> positional = new ArrayList<>();
+        for (String a : args) {
+            if (a.equals("--reset-admin-password")) reset = true;
+            else positional.add(a);
+        }
+        int port = positional.size() > 0 ? Integer.parseInt(positional.get(0)) : Protocol.TCP_PORT;
+        String dbPath = positional.size() > 1 ? positional.get(1) : "netchat.db";
+        Database db = new Database(dbPath);
+        NetUtil.log("Database: " + new File(dbPath).getAbsolutePath());
+        ChatServer server;
+        try {
+            server = new ChatServer(port, db, reset);
+        } catch (IllegalArgumentException e) {
+            System.err.println("! " + e.getMessage()); // for example a too short NETCHAT_ADMIN_PASSWORD
+            System.exit(2);
+            return;
+        }
+        server.start();
+    }
+}
