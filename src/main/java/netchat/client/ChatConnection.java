@@ -172,8 +172,85 @@ public final class ChatConnection {
         send("MSG " + text);
     }
 
+    /** Answers the message with this id (a message of the room you are in). */
+    public void reply(long id, String text) {
+        send("REPLY " + id + " " + text);
+    }
+
+    /** Changes the text of one of your own messages. */
+    public void edit(long id, String text) {
+        send("EDIT " + id + " " + text);
+    }
+
+    /** Deletes one of your own messages. */
+    public void deleteMessage(long id) {
+        send("DELETE " + id);
+    }
+
+    private final java.util.ArrayList<ChatEvents.RoomLine> rhPage = new java.util.ArrayList<>(); // reader thread only
+    private final java.util.ArrayList<ChatEvents.SearchLine> searchPage = new java.util.ArrayList<>(); // reader thread only
+    private final java.util.ArrayList<ChatEvents.PrivateLine> pmPage = new java.util.ArrayList<>(); // reader thread only
+
+    private static long parseId(String s) {
+        try {
+            return Long.parseLong(s.strip());
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
     public void sendPrivate(String user, String text) {
         send("PM " + user + " " + text);
+    }
+
+    /** Answers private message {@code id} (in the same conversation). */
+    public void replyPrivate(long id, String text) {
+        send("PMREPLY " + id + " " + text);
+    }
+
+    public void editPrivate(long id, String text) {
+        send("PMEDIT " + id + " " + text);
+    }
+
+    public void deletePrivate(long id) {
+        send("PMDELETE " + id);
+    }
+
+    /** Asks for a page of the conversation with {@code user} (beforeId 0: the newest). Answer: privateHistory(). Also marks it read. */
+    public void privateHistory(String user, long beforeId) {
+        send("PMHIST " + user + (beforeId > 0 ? " " + beforeId : ""));
+    }
+
+    /**
+     * Searches the stored messages of a room ({@code scope} = room name) or of your conversation with a person
+     * ({@code scope} = "@user"). {@code before}: 0 for the newest hits, otherwise the cursor of the previous page.
+     * Answer: searchResults() carrying the same {@code token}.
+     */
+    public void search(long token, String scope, long before, String text) {
+        send("SEARCH " + token + " " + scope + " " + before + " " + text.replace('\n', ' ').replace('\r', ' '));
+    }
+
+    /** Asks for one message (to show what a reply refers to): scope = room or "@user". Answer: quoted() or noQuote(). */
+    public void quote(String scope, long id) {
+        send("QUOTE " + scope + " " + id);
+    }
+
+    /**
+     * Asks for the messages around one message (25 before, itself, 25 after), scope = room or "@user". Answer: the
+     * same searchResults() as for search() with this {@code token} (or noQuote()).
+     */
+    public void around(long token, String scope, long id) {
+        send("AROUND " + token + " " + scope + " " + id);
+    }
+
+    /** Tells the server that you have read what {@code user} sent you (clears the unread count after a reconnect). */
+    /** Asks for a page of a room's stored history older than message {@code beforeId} (0: the newest). Answer: roomHistory(). */
+    public void roomHistory(String room, long beforeId) {
+        send("ROOMHIST " + room + (beforeId > 0 ? " " + beforeId : ""));
+    }
+
+    public void markPrivateRead(String user) {
+        send("PMREAD " + user);
     }
 
     /** Asks for the list of online users (of one room, or of all rooms when {@code room} is null). Answer: users(). */
@@ -318,22 +395,104 @@ public final class ChatConnection {
                             events.loginFailed(p[1]);
                         }
                     }
-                    case "MSG" -> {
+                    case "MSG" -> { // id from replyTo text
                         String[] m = split2(p[1]);
-                        events.message(m[0], m[1]);
+                        String[] f = split2(m[1]);
+                        String[] r = split2(f[1]);
+                        events.message(parseId(m[0]), f[0], parseId(r[0]), r[1]);
                     }
-                    case "HIST" -> {
+                    case "HIST" -> { // id from replyTo edited time text
                         String[] m = split2(p[1]);
-                        events.history(m[0], m[1]);
+                        String[] f = split2(m[1]);
+                        String[] r = split2(f[1]);
+                        String[] e = split2(r[1]);
+                        String[] t = split2(e[1]);
+                        events.history(parseId(m[0]), f[0], parseId(r[0]), e[0].equals("1"), parseLong(t[0]), t[1]);
                     }
-                    case "PM" -> {
-                        String[] m = split2(p[1]);
-                        events.privateMessage(m[0], m[1], 0);
+                    case "HISTEND" -> { // room more
+                        String[] a = p[1].split(" ");
+                        events.historyEnd(a[0], a.length > 1 && a[1].equals("1"));
                     }
-                    case "OFFLINE" -> { // from, time in milliseconds, text
+                    case "RHLINE" -> { // id time from replyTo edited text
                         String[] m = split2(p[1]);
                         String[] t = split2(m[1]);
-                        events.privateMessage(m[0], t[1], parseLong(t[0]));
+                        String[] f = split2(t[1]);
+                        String[] r = split2(f[1]);
+                        String[] e = split2(r[1]);
+                        rhPage.add(new ChatEvents.RoomLine(parseId(m[0]), parseLong(t[0]), f[0], parseId(r[0]), e[0].equals("1"), e[1]));
+                    }
+                    case "RHEND" -> { // room more
+                        String[] a = p[1].split(" ");
+                        List<ChatEvents.RoomLine> page = List.copyOf(rhPage);
+                        rhPage.clear();
+                        events.roomHistory(a[0], page, a.length > 1 && a[1].equals("1"));
+                    }
+                    case "EDITED" -> {
+                        String[] m = split2(p[1]);
+                        events.messageEdited(parseId(m[0]), m[1]);
+                    }
+                    case "DELETED" -> events.messageDeleted(parseId(p[1]));
+                    case "PM" -> { // id from to time replyTo text
+                        String[] m = split2(p[1]);
+                        String[] f = split2(m[1]);
+                        String[] t = split2(f[1]);
+                        String[] r = split2(t[1]);
+                        String[] x = split2(r[1]);
+                        events.privateMessage(parseId(m[0]), f[0], t[0], parseLong(r[0]), parseId(x[0]), x[1]);
+                    }
+                    case "PMEDITED" -> {
+                        String[] m = split2(p[1]);
+                        events.privateEdited(parseId(m[0]), m[1]);
+                    }
+                    case "PMDELETED" -> events.privateDeleted(parseId(p[1]));
+                    case "PMLINE" -> { // id time from to replyTo edited text
+                        String[] m = split2(p[1]);
+                        String[] t = split2(m[1]);
+                        String[] f = split2(t[1]);
+                        String[] to = split2(f[1]);
+                        String[] r = split2(to[1]);
+                        String[] e = split2(r[1]);
+                        pmPage.add(new ChatEvents.PrivateLine(parseId(m[0]), parseLong(t[0]), f[0], to[0], parseId(r[0]),
+                                e[0].equals("1"), e[1]));
+                    }
+                    case "PMEND" -> { // peer more
+                        String[] a = p[1].split(" ");
+                        List<ChatEvents.PrivateLine> page = List.copyOf(pmPage);
+                        pmPage.clear();
+                        events.privateHistory(a[0], page, a.length > 1 && a[1].equals("1"));
+                    }
+                    case "SLINE" -> { // token id time from to replyTo edited text
+                        String[] tk = split2(p[1]);
+                        String[] m = split2(tk[1]);
+                        String[] t = split2(m[1]);
+                        String[] f = split2(t[1]);
+                        String[] to = split2(f[1]);
+                        String[] r = split2(to[1]);
+                        String[] e = split2(r[1]);
+                        searchPage.add(new ChatEvents.SearchLine(parseId(m[0]), parseLong(t[0]), f[0], to[0], parseId(r[0]),
+                                e[0].equals("1"), e[1]));
+                    }
+                    case "QUOTED" -> { // id time from text
+                        String[] m = split2(p[1]);
+                        String[] t = split2(m[1]);
+                        String[] f = split2(t[1]);
+                        events.quoted(parseId(m[0]), parseLong(t[0]), f[0], f[1]);
+                    }
+                    case "NOQUOTE" -> events.noQuote(parseId(p[1].strip()));
+                    case "SEARCHEND" -> { // token more cursor
+                        String[] a = p[1].split(" ");
+                        List<ChatEvents.SearchLine> page = List.copyOf(searchPage);
+                        searchPage.clear();
+                        events.searchResults(parseLong(a[0]), page, a.length > 1 && a[1].equals("1"),
+                                a.length > 2 ? parseLong(a[2]) : 0);
+                    }
+                    case "PMUNREAD" -> {
+                        Map<String, Integer> unread = new LinkedHashMap<>();
+                        for (String part : p[1].strip().split(",")) {
+                            String[] kv = part.split(":");
+                            if (kv.length == 2) unread.put(kv[0], (int) parseLong(kv[1]));
+                        }
+                        events.unreadPrivate(unread);
                     }
                     case "QUEUED" -> events.queued(p[1]);
                     case "ROOM" -> events.room(p[1]);

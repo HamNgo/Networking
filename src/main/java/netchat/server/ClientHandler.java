@@ -11,17 +11,18 @@ import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.sql.SQLException;
 
 /**
  * One thread per connected client. Line-based text protocol.
  *
  * Client to server: REGISTER name password | LOGIN name password
- *                   | MSG text | PM user text | WHO [room] | PRESENCE | TYPING | JOIN room | LEAVE | ROOMS | QUIT
+ *                   | MSG text | REPLY id text | EDIT id text | DELETE id | PM user text | PMREPLY id text | PMEDIT id text | PMDELETE id | PMHIST user [beforeId] | ROOMHIST room [beforeId] | SEARCH token room|@user beforeId text | PMREAD user | WHO [room] | PRESENCE | TYPING | JOIN room | LEAVE | ROOMS | QUIT
  *                   | SENDFILE / FILE_ACCEPT / FILE_REJECT / FILE_VIA / FILE_DATA / FILE_END / FILE_DONE / FILE_CANCEL
  *                     (file transfer, see {@link FileTransferManager})
- * Server to client: OK name | ERR reason | MSG from text | PM from text | SYS text
- *                   | HIST from text | USERS a,b,c | PRESENCE alice:lobby:u,robo:lobby:b | TYPING name | ROOM name | ROOMS lobby:2,dev:1
+ * Server to client: OK name | ERR reason | MSG id from replyTo text | EDITED id text | DELETED id | PM id from to time replyTo text | PMEDITED id text | PMDELETED id | PMUNREAD a:2,b:1 | PMLINE ... | PMEND peer more | SYS text
+ *                   | HIST id from replyTo edited time text | HISTEND room more | RHLINE id time from replyTo edited text | RHEND room more | SLINE token id time from to replyTo edited text | SEARCHEND token more cursor | USERS a,b,c | PRESENCE alice:lobby:u,robo:lobby:b | TYPING name | ROOM name | ROOMS lobby:2,dev:1
  *                   | QUEUED user | OFFLINE from millis text | KICKED reason | BYE
  *                   | FILE_PENDING / FILE_ERR / FILE_OFFER / FILE_GO / FILE_DIRECT / FILE_DENIED / FILE_DATA
  *                     / FILE_END / FILE_RESULT / FILE_CANCELLED
@@ -147,26 +148,153 @@ public class ClientHandler implements Runnable, ChatUser {
                 if (rest.isEmpty()) send("ERR Empty message");
                 else server.broadcast(room, name, rest);
             }
+            case "REPLY", "EDIT" -> {
+                int i = rest.indexOf(' ');
+                long id = i < 0 ? 0 : parseId(rest.substring(0, i));
+                String text = i < 0 ? "" : rest.substring(i + 1).strip();
+                if (id <= 0 || text.isEmpty()) reply("Usage: " + cmd + " <message id> <text>");
+                else reply(cmd.equals("REPLY") ? server.reply(this, id, text) : server.editMessage(this, id, text));
+            }
+            case "DELETE" -> {
+                long id = parseId(rest);
+                if (id <= 0) reply("Usage: DELETE <message id>");
+                else reply(server.deleteMessage(this, id));
+            }
             case "PM" -> {
                 int i = rest.indexOf(' ');
-                if (i < 0) {
-                    send("ERR Usage: PM <user> <text>");
+                String to = i < 0 ? "" : rest.substring(0, i);
+                String text = i < 0 ? "" : rest.substring(i + 1).strip();
+                if (i < 0) send("ERR Usage: PM <user> <text>");
+                else if (text.isEmpty()) send("ERR Empty message");
+                else pmResult(server.privateMessage(this, to, text), to);
+            }
+            case "PMREPLY" -> {
+                int i = rest.indexOf(' ');
+                long id = i < 0 ? 0 : parseId(rest.substring(0, i));
+                String text = i < 0 ? "" : rest.substring(i + 1).strip();
+                if (id <= 0 || text.isEmpty()) send("ERR Usage: PMREPLY <message id> <text>");
+                else pmResult(server.direct().reply(this, id, text), null);
+            }
+            case "PMEDIT" -> {
+                int i = rest.indexOf(' ');
+                long id = i < 0 ? 0 : parseId(rest.substring(0, i));
+                String text = i < 0 ? "" : rest.substring(i + 1).strip();
+                if (id <= 0 || text.isEmpty()) send("ERR Usage: PMEDIT <message id> <text>");
+                else reply(server.direct().change(this, id, text));
+            }
+            case "PMDELETE" -> {
+                long id = parseId(rest);
+                if (id <= 0) send("ERR Usage: PMDELETE <message id>");
+                else reply(server.direct().change(this, id, null));
+            }
+            case "PMHIST" -> { // PMHIST <user> [beforeId]
+                String[] a = rest.split("\\s+");
+                if (rest.isEmpty() || a.length > 2) {
+                    send("ERR Usage: PMHIST <user> [before message id]");
                 } else {
-                    String to = rest.substring(0, i);
-                    String text = rest.substring(i + 1).strip();
-                    if (text.isEmpty()) {
-                        send("ERR Empty message");
-                    } else {
-                        switch (server.privateMessage(name, to, text)) {
-                            case DELIVERED -> { }
-                            case QUEUED -> send("QUEUED " + to);
-                            case NO_SUCH_USER -> send("ERR No such user: " + to);
-                            case MAILBOX_FULL -> send("ERR " + to + "'s mailbox is full ("
-                                    + Database.MAX_OFFLINE_PER_USER + " waiting messages)");
-                            case ERROR -> send("ERR Server error, try again later");
+                    try {
+                        DirectMessages.Page page = server.direct().conversation(name, a[0], a.length > 1 ? parseId(a[1]) : 0);
+                        if (page == null) {
+                            send("ERR No such user: " + a[0]);
+                        } else {
+                            for (Database.PrivateMessage m : page.messages()) {
+                                send("PMLINE " + m.id() + " " + m.time() + " " + m.from() + " " + m.to() + " " + m.replyTo()
+                                        + " " + (m.edited() ? 1 : 0) + " " + m.text());
+                            }
+                            send("PMEND " + page.peer() + " " + (page.more() ? 1 : 0));
                         }
+                    } catch (SQLException e) {
+                        NetUtil.log("Database error: " + e.getMessage());
+                        send("ERR Server error, try again later");
                     }
                 }
+            }
+            case "ROOMHIST" -> { // ROOMHIST <room> [beforeId]
+                String[] a = rest.split("\\s+");
+                if (rest.isEmpty() || a.length > 2) {
+                    send("ERR Usage: ROOMHIST <room> [before message id]");
+                } else {
+                    try {
+                        ChatServer.RoomPage page = server.roomHistory(name, a[0], a.length > 1 ? parseId(a[1]) : 0, ChatServer.HISTORY_PAGE);
+                        if (page == null) {
+                            send("ERR No such room: " + a[0]);
+                        } else {
+                            for (ChatMessage m : page.messages()) {
+                                send("RHLINE " + m.id() + " " + m.time() + " " + m.from() + " " + m.replyTo() + " " + (m.edited() ? 1 : 0) + " " + m.text());
+                            }
+                            send("RHEND " + page.room() + " " + (page.more() ? 1 : 0));
+                        }
+                    } catch (SQLException e) {
+                        NetUtil.log("Database error: " + e.getMessage());
+                        send("ERR Server error, try again later");
+                    }
+                }
+            }
+            case "SEARCH" -> { // SEARCH <token> <room | @user> <beforeId> <text>
+                String[] a = rest.split("\\s+", 4);
+                long token = a.length < 4 ? 0 : parseId(a[0]);
+                if (a.length < 4 || token <= 0 || a[3].isBlank()) {
+                    send("ERR Usage: SEARCH <token> <room or @user> <before id, 0 = newest> <text>");
+                } else {
+                    try {
+                        MessageSearch.Result r = server.search(name, a[1], a[3], parseId(a[2]));
+                        if (r == null) {
+                            send("ERR No such room or user: " + a[1]);
+                        } else {
+                            for (MessageSearch.Hit h : r.hits()) {
+                                send("SLINE " + token + " " + h.id() + " " + h.time() + " " + h.from() + " " + h.to() + " " + h.replyTo()
+                                        + " " + (h.edited() ? 1 : 0) + " " + h.text());
+                            }
+                            send("SEARCHEND " + token + " " + (r.more() ? 1 : 0) + " " + r.cursor());
+                        }
+                    } catch (SQLException e) {
+                        NetUtil.log("Database error: " + e.getMessage());
+                        send("ERR Server error, try again later");
+                    }
+                }
+            }
+            case "QUOTE" -> { // QUOTE <room | @user> <id>  ->  QUOTED id time from text  |  NOQUOTE id
+                String[] a = rest.split("\\s+");
+                long id = a.length == 2 ? parseId(a[1]) : 0;
+                if (id <= 0) {
+                    send("ERR Usage: QUOTE <room or @user> <message id>");
+                } else {
+                    try {
+                        MessageSearch.Hit h = server.quote(name, a[0], id);
+                        send(h == null ? "NOQUOTE " + id : "QUOTED " + id + " " + h.time() + " " + h.from() + " " + h.text());
+                    } catch (SQLException e) {
+                        NetUtil.log("Database error: " + e.getMessage());
+                        send("ERR Server error, try again later");
+                    }
+                }
+            }
+            case "AROUND" -> { // AROUND <token> <room | @user> <id>  ->  SLINE ... SEARCHEND token 0 0   |  NOQUOTE id
+                String[] a = rest.split("\\s+");
+                long token = a.length == 3 ? parseId(a[0]) : 0;
+                long id = a.length == 3 ? parseId(a[2]) : 0;
+                if (token <= 0 || id <= 0) {
+                    send("ERR Usage: AROUND <token> <room or @user> <message id>");
+                } else {
+                    try {
+                        List<MessageSearch.Hit> hits = server.around(name, a[1], id);
+                        if (hits == null) {
+                            send("NOQUOTE " + id);
+                        } else {
+                            for (MessageSearch.Hit h : hits) {
+                                send("SLINE " + token + " " + h.id() + " " + h.time() + " " + h.from() + " " + h.to() + " " + h.replyTo()
+                                        + " " + (h.edited() ? 1 : 0) + " " + h.text());
+                            }
+                            send("SEARCHEND " + token + " 0 0");
+                        }
+                    } catch (SQLException e) {
+                        NetUtil.log("Database error: " + e.getMessage());
+                        send("ERR Server error, try again later");
+                    }
+                }
+            }
+            case "PMREAD" -> {
+                if (rest.isEmpty()) send("ERR Usage: PMREAD <user>");
+                else server.direct().markRead(name, rest);
             }
             case "WHO" -> {
                 if (rest.isEmpty()) {
@@ -231,6 +359,28 @@ public class ClientHandler implements Runnable, ChatUser {
             default -> send("ERR Unknown command: " + cmd);
         }
         return true;
+    }
+
+    private static long parseId(String s) {
+        try {
+            return Long.parseLong(s.strip());
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    /** Turns the result of sending a private message into an error line where needed. */
+    private void pmResult(ChatServer.PmResult result, String to) {
+        switch (result) {
+            case DELIVERED -> { }
+            case QUEUED -> { if (to != null) send("QUEUED " + to); }
+            case NO_SUCH_USER -> send("ERR No such user" + (to == null ? "" : ": " + to));
+            case NO_SUCH_MESSAGE -> send("ERR No such message");
+            case SELF -> send("ERR You cannot send a private message to yourself");
+            case TOO_MANY_UNREAD -> send("ERR " + (to == null ? "That person" : to) + " has " + Database.MAX_UNREAD_PER_PAIR
+                    + " unread messages from you already. Wait until they have read them");
+            case ERROR -> send("ERR Server error, try again later");
+        }
     }
 
     /** Sends an error line when a command failed (error is not null). */

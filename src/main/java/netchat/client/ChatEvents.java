@@ -23,14 +23,65 @@ public interface ChatEvents {
     /** The server refused something after login, for example a private message to an unknown user. */
     default void error(String text) {}
 
-    /** A public message in the room you are in. */
-    default void message(String from, String text) {}
+    /** A public message in the room you are in. {@code replyTo} is the id of the message it answers (0 = none). */
+    default void message(long id, String from, long replyTo, String text) {}
+
+    /** The text of one of the messages in the room was changed by its author. */
+    default void messageEdited(long id, String text) {}
+
+    /** One of the messages in the room was deleted by its author. */
+    default void messageDeleted(long id) {}
 
     /** A message from before you came into the room. */
-    default void history(String from, String text) {}
+    default void history(long id, String from, long replyTo, boolean edited, long time, String text) {}
 
-    /** A private message. {@code sentAt} is the time in milliseconds, or 0 if it is arriving live. */
-    default void privateMessage(String from, String text, long sentAt) {}
+    /** Ends the history that is sent when you enter a room. {@code more}: older messages are stored (roomHistory). */
+    default void historyEnd(String room, boolean more) {}
+
+    /** One stored message of a room (from the paged history). */
+    record RoomLine(long id, long time, String from, long replyTo, boolean edited, String text) {}
+
+    /** A page of a room's stored history (answer to roomHistory), oldest first; {@code more}: older messages exist. */
+    default void roomHistory(String room, List<RoomLine> lines, boolean more) {}
+
+    /** One message of a private conversation (from the history list). */
+    /** One search hit; {@code to} is "-" for a room message, otherwise the recipient of the private message. */
+    record SearchLine(long id, long time, String from, String to, long replyTo, boolean edited, String text) {}
+
+    /**
+     * A page of search results (answer to search), oldest first. {@code more}: older hits exist; ask again with
+     * {@code cursor} as the "before" value.
+     */
+    default void searchResults(long token, List<SearchLine> lines, boolean more, long cursor) {}
+
+    /** The text of a message that another message replies to (answer to quote()). */
+    default void quoted(long id, long time, String from, String text) {}
+
+    /** The message asked for with quote() or around() does not exist (any more) or is not yours to see. */
+    default void noQuote(long id) {}
+
+    record PrivateLine(long id, long time, String from, String to, long replyTo, boolean edited, String text) {}
+
+    /**
+     * A private message, sent or received (you also get your own, with its id). {@code to} is the other person when
+     * {@code from} is you. {@code replyTo} is the id of the message answered (0 = none).
+     */
+    default void privateMessage(long id, String from, String to, long time, long replyTo, String text) {}
+
+    /** The text of a private message was changed by its author. */
+    default void privateEdited(long id, String text) {}
+
+    /** A private message was deleted by its author. */
+    default void privateDeleted(long id) {}
+
+    /**
+     * A page of the conversation with {@code peer} (answer to privateHistory), oldest first. {@code more}: older
+     * messages exist; ask again with the id of the first message.
+     */
+    default void privateHistory(String peer, List<PrivateLine> lines, boolean more) {}
+
+    /** After login: how many unread private messages each person has sent you ("alice" -> 3). */
+    default void unreadPrivate(Map<String, Integer> perSender) {}
 
     /** "bob joined the chat", "alice was removed by an admin", ... */
     default void system(String text) {}

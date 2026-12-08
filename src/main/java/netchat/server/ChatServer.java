@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -49,7 +50,7 @@ public class ChatServer {
     public static final String LOBBY = "lobby";
 
     /** What happened to a private message. */
-    public enum PmResult { DELIVERED, QUEUED, NO_SUCH_USER, MAILBOX_FULL, ERROR }
+    public enum PmResult { DELIVERED, QUEUED, NO_SUCH_USER, NO_SUCH_MESSAGE, TOO_MANY_UNREAD, SELF, ERROR }
 
     private final ConcurrentHashMap<String, ChatUser> users = new ConcurrentHashMap<>();
     private final Map<String, Deque<ChatMessage>> histories = new HashMap<>(); // per room, guarded by itself
@@ -63,6 +64,7 @@ public class ChatServer {
     private final MulticastAnnouncer announcer = new MulticastAnnouncer();
     private final int tcpPort;
     private final Database db;
+    private final DirectMessages direct;
     private final AdminAuth adminAuth;
     private final FileTransferManager files = new FileTransferManager(this);
     private final ApiService api = new ApiService(this);
@@ -71,6 +73,7 @@ public class ChatServer {
     public ChatServer(int tcpPort, Database db, boolean resetAdminPassword) throws SQLException {
         this.tcpPort = tcpPort;
         this.db = db;
+        this.direct = new DirectMessages(this, db);
         this.adminAuth = new AdminAuth(db, resetAdminPassword);
         this.privateRooms = new PrivateRooms(db);
         knownRooms.add(LOBBY);
@@ -164,15 +167,22 @@ public class ChatServer {
 
     /** A public message, seen only by the users who are in that room. It is saved in the room's history. */
     public void broadcast(String room, String from, String text) {
+        broadcast(room, from, text, 0);
+    }
+
+    /** Like {@link #broadcast(String, String, String)}; {@code replyTo} is the id of the message answered (0 = none). */
+    public void broadcast(String room, String from, String text, long replyTo) {
         totalMessages.incrementAndGet();
-        ChatMessage msg = new ChatMessage(System.currentTimeMillis(), from, text);
+        long time = System.currentTimeMillis();
+        ChatMessage msg;
         synchronized (histories) {
             Deque<ChatMessage> history = historyOf(room); // loads the saved history first, so the new message is not counted twice
-            db.saveMessage(room, msg);
+            long id = db.saveMessage(room, time, from, text, replyTo);
+            msg = new ChatMessage(id, time, from, text, replyTo, false);
             history.addLast(msg);
             while (history.size() > HISTORY_LIMIT) history.removeFirst();
         }
-        String line = "MSG " + from + " " + text;
+        String line = "MSG " + msg.id() + " " + from + " " + replyTo + " " + text;
         boolean isPrivate = privateRooms.exists(room);
         for (ChatUser h : users.values()) {
             if (h.room().equals(room)) h.send(line);
@@ -181,6 +191,68 @@ public class ChatServer {
                 h.send("ACTIVITY " + room + (mentions(text, h.name()) ? " m" : ""));
             }
         }
+    }
+
+    /** Answers a message of the room the user is in. Returns an error text, or null when it was sent. */
+    public String reply(ChatUser user, long replyTo, String text) {
+        try {
+            Database.Stored target = db.findMessage(replyTo);
+            if (target == null || !target.room().equals(user.room())) return "That message is not in this room (any more)";
+        } catch (SQLException e) {
+            NetUtil.log("Database error: " + e.getMessage());
+            return "Server error, try again later";
+        }
+        broadcast(user.room(), user.name(), text, replyTo);
+        return null;
+    }
+
+    /** Changes the text of the user's own message. Returns an error text, or null on success. */
+    public String editMessage(ChatUser user, long id, String text) {
+        return changeMessage(user, id, text);
+    }
+
+    /** Removes the user's own message. Returns an error text, or null on success. */
+    public String deleteMessage(ChatUser user, long id) {
+        return changeMessage(user, id, null);
+    }
+
+    /** Edit (text given) or delete (text null) a message; only its author may do that. */
+    private String changeMessage(ChatUser user, long id, String text) {
+        String room;
+        synchronized (histories) {
+            try {
+                Database.Stored stored = db.findMessage(id);
+                if (stored == null) return "No such message";
+                if (!stored.message().from().equals(user.name())) return "You can only change your own messages";
+                room = stored.room();
+                if (!canSee(user.name(), room)) return "No such message";
+                if (text == null) {
+                    db.deleteMessage(id);
+                } else {
+                    if (text.equals(stored.message().text())) return null; // nothing changed
+                    db.updateMessage(id, text);
+                }
+            } catch (SQLException e) {
+                NetUtil.log("Database error: " + e.getMessage());
+                return "Server error, try again later";
+            }
+            Deque<ChatMessage> history = histories.get(room);
+            if (history != null) {
+                if (text == null) {
+                    history.removeIf(m -> m.id() == id);
+                } else {
+                    ArrayDeque<ChatMessage> copy = new ArrayDeque<>();
+                    for (ChatMessage m : history) copy.addLast(m.id() == id ? m.withText(text) : m);
+                    history.clear();
+                    history.addAll(copy);
+                }
+            }
+        }
+        String line = text == null ? "DELETED " + id : "EDITED " + id + " " + text;
+        for (ChatUser h : users.values()) {
+            if (h.room().equals(room)) h.send(line);
+        }
+        return null;
     }
 
     /** Must be called while holding the lock on {@code histories}. Loads a room's history on first use. */
@@ -198,53 +270,22 @@ public class ChatServer {
         return history;
     }
 
-    /**
-     * Private message. If the user is online it is delivered at once; if the account exists but the
-     * user is offline it is stored and delivered at their next login.
-     */
-    public PmResult privateMessage(String from, String to, String text) {
-        ChatUser target = find(to);
-        if (target != null) {
-            totalMessages.incrementAndGet();
-            target.send("PM " + from + " " + text);
-            return PmResult.DELIVERED;
-        }
-        try {
-            String account = db.findAccountName(to);
-            if (account == null) return PmResult.NO_SUCH_USER;
-            if (!db.storeOffline(from, account, text)) return PmResult.MAILBOX_FULL;
-            totalMessages.incrementAndGet();
-            // The user may have logged in while we were storing: do not leave the message waiting for the next login.
-            ChatUser now = find(account);
-            if (now != null) {
-                deliverOffline(now);
-                return PmResult.DELIVERED;
-            }
-            return PmResult.QUEUED;
-        } catch (SQLException e) {
-            NetUtil.log("Database error (private message): " + e.getMessage());
-            return PmResult.ERROR;
-        }
+    /** The private messages of this server. */
+    public DirectMessages direct() {
+        return direct;
     }
 
-    /** Hands a user the private messages that arrived while they were offline, and tells the senders. */
+    public PmResult privateMessage(ChatUser from, String to, String text) {
+        return direct.send(from, to, text, 0);
+    }
+
+    void countMessage() {
+        totalMessages.incrementAndGet();
+    }
+
+    /** Tells a user who just logged in about the private messages that arrived while they were away. */
     void deliverOffline(ChatUser user) {
-        try {
-            List<Database.OfflineMessage> waiting = db.takeOffline(user.name());
-            Map<String, Integer> perSender = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-            for (Database.OfflineMessage m : waiting) {
-                user.send("OFFLINE " + m.sender() + " " + m.time() + " " + m.body());
-                perSender.merge(m.sender(), 1, Integer::sum);
-            }
-            for (Map.Entry<String, Integer> e : perSender.entrySet()) {
-                ChatUser sender = find(e.getKey());
-                if (sender != null) {
-                    sender.send("SYS " + user.name() + " has received " + e.getValue() + " stored message(s) from you");
-                }
-            }
-        } catch (SQLException e) {
-            NetUtil.log("Database error (offline messages): " + e.getMessage());
-        }
+        direct.deliverUnread(user);
     }
 
     public void system(String text) {
@@ -284,7 +325,72 @@ public class ChatServer {
     }
 
     void sendHistory(ChatUser user, String room) {
-        for (ChatMessage m : recentMessages(room, HISTORY_ON_JOIN)) user.send("HIST " + m.from() + " " + m.text());
+        List<ChatMessage> recent = recentMessages(room, HISTORY_ON_JOIN);
+        for (ChatMessage m : recent) {
+            user.send("HIST " + m.id() + " " + m.from() + " " + m.replyTo() + " " + (m.edited() ? 1 : 0) + " " + m.time() + " " + m.text());
+        }
+        boolean more = false;
+        try {
+            more = !recent.isEmpty() && db.hasOlderMessage(room, recent.get(0).id());
+        } catch (SQLException e) {
+            NetUtil.log("Database error: " + e.getMessage());
+        }
+        user.send("HISTEND " + room + " " + (more ? 1 : 0));
+    }
+
+    /**
+     * Searches the stored messages of {@code scope}: a room name, or {@code @user} for the private conversation of
+     * {@code user} with that person. Returns null when there is no such room or person, or the user cannot see it.
+     */
+    public MessageSearch.Result search(String user, String scope, String query, long beforeId) throws SQLException {
+        if (query == null || query.strip().isEmpty()) return new MessageSearch.Result(List.of(), false, 0);
+        if (query.length() > MessageSearch.MAX_QUERY) query = query.substring(0, MessageSearch.MAX_QUERY);
+        if (scope.startsWith("@")) {
+            String peer = db.findAccountName(scope.substring(1));
+            return peer == null ? null : db.searchPrivate(user, peer, query, beforeId, MessageSearch.PAGE);
+        }
+        String room = scope.toLowerCase(Locale.ROOT);
+        return canSee(user, room) ? db.searchRoom(room, query, beforeId, MessageSearch.PAGE) : null;
+    }
+
+    /** One message of a room ("room") or of the conversation with "@user", for quotes. Null: not found or not allowed. */
+    public MessageSearch.Hit quote(String user, String scope, long id) throws SQLException {
+        if (scope.startsWith("@")) {
+            String peer = db.findAccountName(scope.substring(1));
+            return peer == null ? null : db.privateHit(user, peer, id);
+        }
+        String room = scope.toLowerCase(Locale.ROOT);
+        return canSee(user, room) ? db.roomHit(room, id) : null;
+    }
+
+    /** The messages around one message (25 before, itself, 25 after), oldest first. Null: not found or not allowed. */
+    public List<MessageSearch.Hit> around(String user, String scope, long id) throws SQLException {
+        if (scope.startsWith("@")) {
+            String peer = db.findAccountName(scope.substring(1));
+            return peer == null ? null : db.privateAround(user, peer, id, AROUND_SPAN);
+        }
+        String room = scope.toLowerCase(Locale.ROOT);
+        return canSee(user, room) ? db.roomAround(room, id, AROUND_SPAN) : null;
+    }
+
+    public static final int AROUND_SPAN = 25;
+
+    /** One page of a room's stored history: oldest first, {@code more} = older messages exist. */
+    public record RoomPage(String room, List<ChatMessage> messages, boolean more) {}
+
+    public static final int HISTORY_PAGE = 50;
+
+    /**
+     * Up to {@code limit} messages of a room older than {@code beforeId} (0 = the newest), read from the database, so
+     * the whole history can be reached. Returns null when the user cannot see the room.
+     */
+    public RoomPage roomHistory(String user, String room, long beforeId, int limit) throws SQLException {
+        room = room.toLowerCase(Locale.ROOT);
+        if (!canSee(user, room)) return null;
+        List<ChatMessage> list = db.messagesBefore(room, beforeId, limit + 1);
+        boolean more = list.size() > limit;
+        if (more) list = list.subList(1, list.size());
+        return new RoomPage(room, list, more);
     }
 
     /** Can this user see the room (and read its messages)? Public rooms: everybody. Private rooms: members. */
@@ -367,7 +473,7 @@ public class ChatServer {
             target.send("SYS " + hint);
         } else {
             try {
-                db.storeOffline(by.name(), account, hint); // they will read it at their next login (ignored if their mailbox is full)
+                db.storePrivate(by.name(), account, hint, 0, false); // an unread private message from the owner, seen at their next login
             } catch (SQLException e) {
                 NetUtil.log("Database error (invite note): " + e.getMessage());
             }

@@ -25,7 +25,7 @@ import java.util.Map;
  * in the current folder, copied from the server).
  * Without a host the client finds the server with a UDP discovery broadcast.
  *
- * Commands: /w <user> <text> (private message, kept for the user if they are offline), /who [room],
+ * Commands: /w <user> <text> (private message, stored, also for people who are offline), /pmhist <user> [beforeId], /pmreply <id> <text>, /pmedit <id> <text>, /pmdelete <id>, /who [room],
  * /join <room>, /leave, /rooms, /quit. Anything else is a public message to the current room.
  * Files: /send <user> <file>, /accept <id> [relay], /reject <id>, /cancel <id> (see FileTransfers).
  */
@@ -125,8 +125,25 @@ public class ChatClient {
             else if (line.equals("/delroom") || line.startsWith("/delroom ")) connection.send(("DELROOM " + line.substring(8)).strip());
             else if (line.equals("/leaveroom") || line.startsWith("/leaveroom ")) connection.send(("LEAVEROOM " + line.substring(10)).strip());
             else if (line.equals("/members") || line.startsWith("/members ")) connection.send(("MEMBERS " + line.substring(8)).strip());
+            else if (line.startsWith("/reply ")) connection.send("REPLY " + line.substring(7).strip());
+            else if (line.startsWith("/edit ")) connection.send("EDIT " + line.substring(6).strip());
+            else if (line.startsWith("/delete ")) connection.send("DELETE " + line.substring(8).strip());
             else if (line.equals("/offline")) connection.send("ACCOUNTS");
             else if (line.startsWith("/w ")) connection.send("PM " + line.substring(3).strip());
+            else if (line.startsWith("/roomhist ")) connection.send("ROOMHIST " + line.substring(10).strip());
+            else if (line.startsWith("/search ")) {
+                String[] a = line.substring(8).strip().split("\\s+", 3);
+                if (a.length < 2) System.out.println("Usage: /search <room|@user> <text>");
+                else { lastSearch = new String[] {a[0], a.length > 2 ? a[1] + " " + a[2] : a[1]}; connection.search(1, a[0], 0, lastSearch[1]); }
+            }
+            else if (line.equals("/searchmore")) {
+                if (lastSearch == null || searchCursor <= 0) System.out.println("No older search results.");
+                else connection.search(1, lastSearch[0], searchCursor, lastSearch[1]);
+            }
+            else if (line.startsWith("/pmhist ")) connection.send("PMHIST " + line.substring(8).strip());
+            else if (line.startsWith("/pmreply ")) connection.send("PMREPLY " + line.substring(9).strip());
+            else if (line.startsWith("/pmedit ")) connection.send("PMEDIT " + line.substring(8).strip());
+            else if (line.startsWith("/pmdelete ")) connection.send("PMDELETE " + line.substring(10).strip());
             else if (line.startsWith("/send ")) connection.files().startSend(line.substring(6).strip());
             else if (line.startsWith("/accept ")) connection.files().accept(line.substring(8).strip());
             else if (line.startsWith("/reject ")) connection.files().reject(line.substring(8).strip());
@@ -134,7 +151,7 @@ public class ChatClient {
             else if (line.equals("/send")) System.out.println("! Usage: /send <user> <file>");
             else if (line.matches("/(accept|reject|cancel)")) System.out.println("! Usage: " + line + " <id>");
             else if (line.startsWith("/")) System.out.println("! Unknown command. Try /w <user> <text>, /who [room], "
-                    + "/join <room>, /leave, /rooms, /private <room>, /invite <user> [room], /remove <user> [room], /leaveroom [room], /delroom [room], /members [room], /offline, /send <user> <file>, /accept <id>, /reject <id>, /cancel <id>, /quit");
+                    + "/join <room>, /leave, /rooms, /private <room>, /invite <user> [room], /remove <user> [room], /leaveroom [room], /delroom [room], /members [room], /offline, /reply <id> <text>, /edit <id> <text>, /delete <id>, /send <user> <file>, /accept <id>, /reject <id>, /cancel <id>, /quit");
             else connection.sendPublic(line);
         }
         connection.quit(); // sends QUIT and lets the server's last lines (BYE) print
@@ -159,12 +176,22 @@ public class ChatClient {
         return stdin.readLine();
     }
 
+    private static volatile String[] lastSearch;
+    private static volatile long searchCursor;
+
     /** Prints everything the server says, one line each. */
     private static final class ConsoleEvents implements ChatEvents {
         private static final DateTimeFormatter TIME_FORMAT =
                 DateTimeFormatter.ofPattern("d MMM HH:mm").withZone(ZoneId.systemDefault());
 
+        private static final DateTimeFormatter SEARCH_TIME =
+                DateTimeFormatter.ofPattern("d MMM yyyy HH:mm").withZone(ZoneId.systemDefault());
+
+        private volatile String me = "";
+
+
         @Override public void loggedIn(String name) {
+            me = name;
             System.out.println("* Logged in as " + name);
         }
 
@@ -177,17 +204,68 @@ public class ChatClient {
             System.out.println("! " + text);
         }
 
-        @Override public void message(String from, String text) {
-            System.out.println("<" + from + "> " + text);
+        @Override public void message(long id, String from, long replyTo, String text) {
+            System.out.println("#" + id + " <" + from + "> " + (replyTo > 0 ? "(re #" + replyTo + ") " : "") + text);
         }
 
-        @Override public void history(String from, String text) {
-            System.out.println("(earlier) <" + from + "> " + text);
+        @Override public void history(long id, String from, long replyTo, boolean edited, long time, String text) {
+            System.out.println("(earlier) #" + id + " <" + from + "> " + (replyTo > 0 ? "(re #" + replyTo + ") " : "") + text
+                    + (edited ? " (edited)" : ""));
         }
 
-        @Override public void privateMessage(String from, String text, long sentAt) {
-            String when = sentAt == 0 ? "" : ", " + TIME_FORMAT.format(Instant.ofEpochMilli(sentAt));
-            System.out.println("[private from " + from + when + "] " + text);
+        @Override public void historyEnd(String room, boolean more) {
+            if (more) System.out.println("(older messages exist: /roomhist " + room + " <id of the first message above>)");
+        }
+
+        @Override public void roomHistory(String room, List<RoomLine> lines, boolean more) {
+            System.out.println("* Older messages of #" + room + (more ? " (still older: /roomhist " + room + " " + lines.get(0).id() + ")" : ""));
+            for (RoomLine l : lines) {
+                System.out.println("  #" + l.id() + " " + TIME_FORMAT.format(Instant.ofEpochMilli(l.time())) + " <" + l.from() + "> "
+                        + (l.replyTo() > 0 ? "(re #" + l.replyTo() + ") " : "") + l.text() + (l.edited() ? " (edited)" : ""));
+            }
+        }
+
+        @Override public void messageEdited(long id, String text) {
+            System.out.println("#" + id + " edited: " + text);
+        }
+
+        @Override public void messageDeleted(long id) {
+            System.out.println("#" + id + " deleted");
+        }
+
+        @Override public void privateMessage(long id, String from, String to, long time, long replyTo, String text) {
+            String re = replyTo > 0 ? " (re #" + replyTo + ")" : "";
+            if (from.equalsIgnoreCase(me)) System.out.println("[private #" + id + " to " + to + "]" + re + " " + text);
+            else System.out.println("[private #" + id + " from " + from + ", " + TIME_FORMAT.format(Instant.ofEpochMilli(time)) + "]" + re + " " + text);
+        }
+
+        @Override public void privateEdited(long id, String text) {
+            System.out.println("[private #" + id + " edited] " + text);
+        }
+
+        @Override public void privateDeleted(long id) {
+            System.out.println("[private #" + id + " deleted]");
+        }
+
+        @Override public void searchResults(long token, List<SearchLine> lines, boolean more, long cursor) {
+            searchCursor = more ? cursor : 0;
+            System.out.println("* " + lines.size() + " hit(s)" + (more ? " (older ones exist: /searchmore)" : ""));
+            for (SearchLine l : lines) {
+                System.out.println("  #" + l.id() + " " + SEARCH_TIME.format(Instant.ofEpochMilli(l.time())) + " <" + l.from() + ">"
+                        + (l.to().equals("-") ? "" : " -> " + l.to()) + " " + l.text());
+            }
+        }
+
+        @Override public void privateHistory(String peer, List<PrivateLine> lines, boolean more) {
+            System.out.println("* Conversation with " + peer + (more ? " (older messages exist: /pmhist " + peer + " " + lines.get(0).id() + ")" : ""));
+            for (PrivateLine l : lines) {
+                System.out.println("  #" + l.id() + " " + TIME_FORMAT.format(Instant.ofEpochMilli(l.time())) + " <" + l.from() + "> "
+                        + (l.replyTo() > 0 ? "(re #" + l.replyTo() + ") " : "") + l.text() + (l.edited() ? " (edited)" : ""));
+            }
+        }
+
+        @Override public void unreadPrivate(Map<String, Integer> perSender) {
+            System.out.println("* Unread private messages: " + perSender + " (open a conversation with /pmhist <user>)");
         }
 
         @Override public void system(String text) {

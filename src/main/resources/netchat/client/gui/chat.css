@@ -162,9 +162,10 @@
 .list-view { -fx-background-color: transparent; -fx-background-insets: 0; -fx-padding: 0; }
 .list-view .list-cell { -fx-background-color: transparent; -fx-text-fill: -nc-text; }
 .list-view:focused .list-cell:filled:selected, .list-view .list-cell:filled:selected { -fx-background-color: transparent; }
-.list-view .scroll-bar:vertical { -fx-pref-width: 10; }
-.list-view .scroll-bar .track { -fx-background-color: transparent; }
-.list-view .scroll-bar .thumb { -fx-background-color: -nc-border; -fx-background-radius: 6; }
+.list-view .scroll-bar:vertical { -fx-pref-width: 14; -fx-padding: 2; }
+.list-view .scroll-bar .track { -fx-background-color: -nc-border; -fx-background-radius: 6; -fx-opacity: 0.35; }
+.list-view .scroll-bar .thumb { -fx-background-color: -nc-muted; -fx-background-radius: 6; -fx-opacity: 0.7; }
+.list-view .scroll-bar .thumb:hover, .list-view .scroll-bar .thumb:pressed { -fx-opacity: 1; }
 .list-view .scroll-bar .increment-button, .list-view .scroll-bar .decrement-button { -fx-pref-height: 0; -fx-padding: 0; }
 .list-view .scroll-bar .increment-arrow, .list-view .scroll-bar .decrement-arrow { -fx-padding: 0; -fx-shape: ""; }
 .list-view .placeholder .label, .list-view .placeholder { -fx-text-fill: -nc-muted; }
@@ -184,6 +185,8 @@
 .conversation { -fx-background-color: -nc-bg; }
 .chat-list { -fx-padding: 8 4 4 4; -fx-hbar-policy: never; }
 .chat-list .list-cell { -fx-padding: 1 10 1 10; }
+.chat-list .list-cell.hoverable:hover { -fx-background-color: rgba(0, 0, 0, 0.045); }
+.root.dark .chat-list .list-cell.hoverable:hover { -fx-background-color: rgba(255, 255, 255, 0.06); }
 .msg-row { -fx-padding: 0; }
 .msg-head { -fx-font-size: 11px; -fx-text-fill: -nc-muted; }
 .msg-body { -fx-font-size: 14px; }
@@ -336,3 +339,21 @@
 .people-count { -fx-text-fill: -nc-muted; -fx-font-size: 12px; }
 
 .muted-room { -fx-opacity: 0.55; }
+
+/* replies and edits */
+.reply-quote {
+    -fx-font-size: 11px;
+    -fx-text-fill: -nc-muted;
+    -fx-background-color: rgba(128,128,128,0.15);
+    -fx-border-color: transparent transparent transparent -nc-border;
+    -fx-border-width: 0 0 0 3;
+    -fx-padding: 3 8 3 8;
+    -fx-background-radius: 4;
+}
+.bubble-mine .reply-quote { -fx-text-fill: rgba(255,255,255,0.85); -fx-background-color: rgba(255,255,255,0.18); -fx-border-color: transparent transparent transparent rgba(255,255,255,0.6); }
+.edited-tag { -fx-font-size: 10px; -fx-text-fill: -nc-muted; }
+.bubble-mine .edited-tag { -fx-text-fill: rgba(255,255,255,0.7); }
+
+/* the message a clicked reply quote points to stays lit for one second */
+.chat-list .list-cell.flash, .chat-list .list-cell.flash:hover { -fx-background-color: rgba(86, 109, 240, 0.20); }
+.root.dark .chat-list .list-cell.flash, .root.dark .chat-list .list-cell.flash:hover { -fx-background-color: rgba(120, 140, 255, 0.28); }

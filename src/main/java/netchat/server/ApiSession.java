@@ -60,28 +60,67 @@ final class ApiSession implements ChatUser {
         String rest = sp < 0 ? "" : line.substring(sp + 1);
         Map<String, Object> e = new LinkedHashMap<>();
         switch (cmd) {
-            case "MSG" -> {
+            case "MSG" -> { // id from replyTo text
                 String[] m = split2(rest);
+                String[] f = split2(m[1]);
+                String[] r = split2(f[1]);
                 e.put("type", "message");
                 e.put("room", room);
-                e.put("from", m[0]);
+                e.put("messageId", parseLong(m[0]));
+                e.put("from", f[0]);
+                e.put("replyTo", parseLong(r[0]));
+                e.put("text", r[1]);
+            }
+            case "EDITED" -> {
+                String[] m = split2(rest);
+                e.put("type", "edited");
+                e.put("room", room);
+                e.put("messageId", parseLong(m[0]));
                 e.put("text", m[1]);
             }
-            case "PM" -> {
+            case "DELETED" -> {
+                e.put("type", "deleted");
+                e.put("room", room);
+                e.put("messageId", parseLong(rest));
+            }
+            case "PM" -> { // id from to time replyTo text
                 String[] m = split2(rest);
+                String[] f = split2(m[1]);
+                String[] t = split2(f[1]);
+                String[] r = split2(t[1]);
+                String[] x = split2(r[1]);
                 e.put("type", "private");
-                e.put("from", m[0]);
-                e.put("text", m[1]);
+                e.put("messageId", parseLong(m[0]));
+                e.put("from", f[0]);
+                e.put("to", t[0]);
+                e.put("text", x[1]);
+                e.put("replyTo", parseLong(x[0]));
                 e.put("offline", false);
+                e.put("sentAt", parseLong(r[0]));
             }
-            case "OFFLINE" -> { // from, time in milliseconds, text
+            case "OFFLINE" -> { // id from time replyTo text: stored while the program was away
                 String[] m = split2(rest);
-                String[] t = split2(m[1]);
+                String[] f = split2(m[1]);
+                String[] t = split2(f[1]);
+                String[] r = split2(t[1]);
                 e.put("type", "private");
-                e.put("from", m[0]);
-                e.put("text", t[1]);
+                e.put("messageId", parseLong(m[0]));
+                e.put("from", f[0]);
+                e.put("to", name);
+                e.put("text", r[1]);
+                e.put("replyTo", parseLong(r[0]));
                 e.put("offline", true);
                 e.put("sentAt", parseLong(t[0]));
+            }
+            case "PMEDITED" -> {
+                String[] m = split2(rest);
+                e.put("type", "private_edited");
+                e.put("messageId", parseLong(m[0]));
+                e.put("text", m[1]);
+            }
+            case "PMDELETED" -> {
+                e.put("type", "private_deleted");
+                e.put("messageId", parseLong(rest));
             }
             case "SYS" -> {
                 e.put("type", "system");

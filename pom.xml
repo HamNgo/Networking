@@ -33,6 +33,13 @@
       <artifactId>javafx-controls</artifactId>
       <version>21.0.5</version>
     </dependency>
+
+    <!-- JNA: lets the graphical client flash its taskbar button on Windows (see Alerts.java). Optional at run time. -->
+    <dependency>
+      <groupId>net.java.dev.jna</groupId>
+      <artifactId>jna</artifactId>
+      <version>5.14.0</version>
+    </dependency>
   </dependencies>
 
   <build>

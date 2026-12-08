@@ -11,6 +11,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * SQLite storage for user accounts and public chat history.
@@ -58,7 +59,25 @@ public class Database implements AutoCloseable {
                       recipient TEXT NOT NULL COLLATE NOCASE,
                       body      TEXT NOT NULL
                     )""");
+            st.execute("""
+                    CREATE TABLE IF NOT EXISTS private_messages (
+                      id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                      time      INTEGER NOT NULL,
+                      sender    TEXT NOT NULL COLLATE NOCASE,
+                      recipient TEXT NOT NULL COLLATE NOCASE,
+                      body      TEXT NOT NULL,
+                      reply_to  INTEGER NOT NULL DEFAULT 0,
+                      edited    INTEGER NOT NULL DEFAULT 0,
+                      read      INTEGER NOT NULL DEFAULT 0
+                    )""");
+            st.execute("CREATE INDEX IF NOT EXISTS idx_private_pair ON private_messages(sender, recipient, id)");
+            st.execute("CREATE INDEX IF NOT EXISTS idx_private_unread ON private_messages(recipient, read)");
+            // older versions kept private messages only until they were delivered: they become unread messages
+            st.execute("INSERT INTO private_messages(time, sender, recipient, body) SELECT time, sender, recipient, body FROM offline_messages ORDER BY id");
+            st.execute("DELETE FROM offline_messages");
             addRoomColumnIfMissing(st);
+            addColumnIfMissing(st, "messages", "reply_to", "INTEGER NOT NULL DEFAULT 0");
+            addColumnIfMissing(st, "messages", "edited", "INTEGER NOT NULL DEFAULT 0");
             addColumnIfMissing(st, "users", "last_seen", "INTEGER NOT NULL DEFAULT 0");
             // Rooms with an owner: private rooms, and public rooms created by a user. Older public rooms exist only as messages.
             // (is_private is added below, because tables from before public rooms had owners lack it)
@@ -182,6 +201,13 @@ public class Database implements AutoCloseable {
         }
     }
 
+    private void exec(String sql, Object... args) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            for (int i = 0; i < args.length; i++) ps.setObject(i + 1, args[i]);
+            ps.executeUpdate();
+        }
+    }
+
     public synchronized void createRoom(String room, String owner) {
         try (PreparedStatement ps = conn.prepareStatement("INSERT INTO rooms(name, owner, created_at) VALUES (?, ?, ?)")) {
             ps.setString(1, room);
@@ -226,9 +252,10 @@ public class Database implements AutoCloseable {
             ps.setString(1, name);
             boolean existed = ps.executeUpdate() > 0;
             if (existed) {
-                // Messages waiting for a deleted account must not be handed to whoever registers the name next.
-                try (PreparedStatement del = conn.prepareStatement("DELETE FROM offline_messages WHERE recipient = ?")) {
+                // Private conversations of a deleted account must not be seen by whoever registers the name next.
+                try (PreparedStatement del = conn.prepareStatement("DELETE FROM private_messages WHERE recipient = ? OR sender = ?")) {
                     del.setString(1, name);
+                    del.setString(2, name);
                     del.executeUpdate();
                 }
             }
@@ -242,51 +269,124 @@ public class Database implements AutoCloseable {
         return a == null ? null : a.username();
     }
 
-    // ---- private messages for users who are offline ----------------------
+    // ---- private messages (stored for good, like room messages) ----------
 
-    public static final int MAX_OFFLINE_PER_USER = 50;
+    /** How many unread messages one person may have waiting from one other person (stops flooding). */
+    public static final int MAX_UNREAD_PER_PAIR = 50;
 
-    public record OfflineMessage(long time, String sender, String body) {}
+    public record PrivateMessage(long id, long time, String from, String to, String text, long replyTo, boolean edited) {}
 
-    /** Stores a private message. Returns false when the recipient's mailbox is full. */
-    public synchronized boolean storeOffline(String sender, String recipient, String body) throws SQLException {
-        try (PreparedStatement count = conn.prepareStatement("SELECT COUNT(*) FROM offline_messages WHERE recipient = ?")) {
-            count.setString(1, recipient);
-            try (ResultSet rs = count.executeQuery()) {
-                if (rs.next() && rs.getInt(1) >= MAX_OFFLINE_PER_USER) return false;
-            }
-        }
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO offline_messages(time, sender, recipient, body) VALUES (?, ?, ?, ?)")) {
-            ps.setLong(1, System.currentTimeMillis());
-            ps.setString(2, sender);
-            ps.setString(3, recipient);
-            ps.setString(4, body);
-            ps.executeUpdate();
-        }
-        return true;
+    private static final String PM_COLUMNS = "id, time, sender, recipient, body, reply_to, edited";
+
+    private static PrivateMessage readPrivate(ResultSet rs) throws SQLException {
+        return new PrivateMessage(rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getString(4), rs.getString(5),
+                rs.getLong(6), rs.getInt(7) != 0);
     }
 
     /**
-     * Returns the stored messages of a user, oldest first, and removes them in the same step,
-     * so two threads can never deliver the same message twice.
+     * Stores a private message (unread). Returns its id, or -1 when {@code from} already has
+     * {@link #MAX_UNREAD_PER_PAIR} unread messages waiting for {@code to}. {@code limited} false skips that check
+     * (system notes).
      */
-    public synchronized List<OfflineMessage> takeOffline(String recipient) throws SQLException {
-        List<OfflineMessage> result = new ArrayList<>();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT time, sender, body FROM offline_messages WHERE recipient = ? ORDER BY id")) {
-            ps.setString(1, recipient);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) result.add(new OfflineMessage(rs.getLong(1), rs.getString(2), rs.getString(3)));
+    public synchronized long storePrivate(String from, String to, String text, long replyTo, boolean limited) throws SQLException {
+        if (limited) {
+            try (PreparedStatement count = conn.prepareStatement(
+                    "SELECT COUNT(*) FROM private_messages WHERE sender = ? AND recipient = ? AND read = 0")) {
+                count.setString(1, from);
+                count.setString(2, to);
+                try (ResultSet rs = count.executeQuery()) {
+                    if (rs.next() && rs.getInt(1) >= MAX_UNREAD_PER_PAIR) return -1;
+                }
             }
         }
-        if (!result.isEmpty()) {
-            try (PreparedStatement del = conn.prepareStatement("DELETE FROM offline_messages WHERE recipient = ?")) {
-                del.setString(1, recipient);
-                del.executeUpdate();
+        try (PreparedStatement ps = conn.prepareStatement(
+                "INSERT INTO private_messages(time, sender, recipient, body, reply_to) VALUES (?, ?, ?, ?, ?)",
+                Statement.RETURN_GENERATED_KEYS)) {
+            ps.setLong(1, System.currentTimeMillis());
+            ps.setString(2, from);
+            ps.setString(3, to);
+            ps.setString(4, text);
+            ps.setLong(5, replyTo);
+            ps.executeUpdate();
+            try (ResultSet rs = ps.getGeneratedKeys()) {
+                return rs.next() ? rs.getLong(1) : 0;
+            }
+        }
+    }
+
+    public synchronized PrivateMessage findPrivate(long id) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("SELECT " + PM_COLUMNS + " FROM private_messages WHERE id = ?")) {
+            ps.setLong(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? readPrivate(rs) : null;
+            }
+        }
+    }
+
+    public synchronized void updatePrivate(long id, String text) throws SQLException {
+        exec("UPDATE private_messages SET body = ?, edited = 1 WHERE id = ?", text, id);
+    }
+
+    public synchronized void deletePrivate(long id) throws SQLException {
+        exec("DELETE FROM private_messages WHERE id = ?", id);
+    }
+
+    /**
+     * The conversation between two people: up to {@code limit} messages older than {@code beforeId} (0 = the newest),
+     * oldest first.
+     */
+    public synchronized List<PrivateMessage> privateHistory(String a, String b, long beforeId, int limit) throws SQLException {
+        List<PrivateMessage> result = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT " + PM_COLUMNS + " FROM (SELECT * FROM private_messages WHERE id < ? AND "
+                        + "((sender = ? AND recipient = ?) OR (sender = ? AND recipient = ?)) ORDER BY id DESC LIMIT ?) ORDER BY id ASC")) {
+            ps.setLong(1, beforeId <= 0 ? Long.MAX_VALUE : beforeId);
+            ps.setString(2, a);
+            ps.setString(3, b);
+            ps.setString(4, b);
+            ps.setString(5, a);
+            ps.setInt(6, limit);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) result.add(readPrivate(rs));
             }
         }
         return result;
+    }
+
+    /** Unread messages per sender, for the unread badges. */
+    public synchronized Map<String, Integer> unreadCounts(String recipient) throws SQLException {
+        Map<String, Integer> result = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT sender, COUNT(*) FROM private_messages WHERE recipient = ? AND read = 0 GROUP BY sender")) {
+            ps.setString(1, recipient);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) result.put(rs.getString(1), rs.getInt(2));
+            }
+        }
+        return result;
+    }
+
+    /** All unread messages for someone, oldest first (used for programs that log in through the REST API). */
+    public synchronized List<PrivateMessage> unreadFor(String recipient) throws SQLException {
+        List<PrivateMessage> result = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT " + PM_COLUMNS + " FROM private_messages WHERE recipient = ? AND read = 0 ORDER BY id")) {
+            ps.setString(1, recipient);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) result.add(readPrivate(rs));
+            }
+        }
+        return result;
+    }
+
+    /** Marks everything {@code sender} wrote to {@code recipient} as read ({@code sender} null: from everybody). */
+    public synchronized void markRead(String recipient, String sender) throws SQLException {
+        if (sender == null) exec("UPDATE private_messages SET read = 1 WHERE recipient = ? AND read = 0", recipient);
+        else exec("UPDATE private_messages SET read = 1 WHERE recipient = ? AND sender = ? AND read = 0", recipient, sender);
+    }
+
+    public synchronized void markReadId(long id) throws SQLException {
+        exec("UPDATE private_messages SET read = 1 WHERE id = ?", id);
     }
 
     /** Small key/value store for server settings (for example the admin password hash). */
@@ -353,32 +453,206 @@ public class Database implements AutoCloseable {
         }
     }
 
-    /** Stores a public message of a room. A failure is logged, but never stops the chat. */
-    public synchronized void saveMessage(String room, ChatMessage m) {
+    /** A stored message together with the room it belongs to. */
+    public record Stored(String room, ChatMessage message) {}
+
+    /** Stores a public message of a room and returns its new id, or 0 when it could not be saved (the chat goes on). */
+    public synchronized long saveMessage(String room, long time, String from, String text, long replyTo) {
         try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO messages(time, sender, body, room) VALUES (?, ?, ?, ?)")) {
-            ps.setLong(1, m.time());
-            ps.setString(2, m.from());
-            ps.setString(3, m.text());
+                "INSERT INTO messages(time, sender, body, room, reply_to) VALUES (?, ?, ?, ?, ?)",
+                Statement.RETURN_GENERATED_KEYS)) {
+            ps.setLong(1, time);
+            ps.setString(2, from);
+            ps.setString(3, text);
             ps.setString(4, room);
+            ps.setLong(5, replyTo);
             ps.executeUpdate();
+            try (ResultSet rs = ps.getGeneratedKeys()) {
+                return rs.next() ? rs.getLong(1) : 0;
+            }
         } catch (SQLException e) {
             NetUtil.log("Could not save message: " + e.getMessage());
+            return 0;
         }
+    }
+
+    /** One message by id, or null. */
+    public synchronized Stored findMessage(long id) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT id, time, sender, body, reply_to, edited, room FROM messages WHERE id = ?")) {
+            ps.setLong(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? new Stored(rs.getString(7), read(rs)) : null;
+            }
+        }
+    }
+
+    public synchronized void updateMessage(long id, String text) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("UPDATE messages SET body = ?, edited = 1 WHERE id = ?")) {
+            ps.setString(1, text);
+            ps.setLong(2, id);
+            ps.executeUpdate();
+        }
+    }
+
+    public synchronized void deleteMessage(long id) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("DELETE FROM messages WHERE id = ?")) {
+            ps.setLong(1, id);
+            ps.executeUpdate();
+        }
+    }
+
+    private static ChatMessage read(ResultSet rs) throws SQLException {
+        return new ChatMessage(rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getString(4), rs.getLong(5), rs.getInt(6) != 0);
     }
 
     /** The newest {@code limit} messages of a room, oldest first. */
     public synchronized List<ChatMessage> recentMessages(String room, int limit) throws SQLException {
+        return messagesBefore(room, 0, limit);
+    }
+
+    /** Up to {@code limit} messages of a room older than message {@code beforeId} (0 = from the newest), oldest first. */
+    public synchronized List<ChatMessage> messagesBefore(String room, long beforeId, int limit) throws SQLException {
         List<ChatMessage> result = new ArrayList<>();
         try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT time, sender, body FROM (SELECT * FROM messages WHERE room = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC")) {
+                "SELECT id, time, sender, body, reply_to, edited FROM (SELECT * FROM messages WHERE room = ? AND id < ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC")) {
             ps.setString(1, room);
-            ps.setInt(2, limit);
+            ps.setLong(2, beforeId <= 0 ? Long.MAX_VALUE : beforeId);
+            ps.setInt(3, limit);
             try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) result.add(new ChatMessage(rs.getLong(1), rs.getString(2), rs.getString(3)));
+                while (rs.next()) result.add(read(rs));
             }
         }
         return result;
+    }
+
+    /** Searches one room (see {@link MessageSearch}): hits older than {@code beforeId} (0 = from the newest). */
+    public synchronized MessageSearch.Result searchRoom(String room, String query, long beforeId, int limit) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT id, time, sender, body, reply_to, edited FROM messages WHERE room = ? AND id < ? ORDER BY id DESC")) {
+            ps.setString(1, room);
+            ps.setLong(2, beforeId <= 0 ? Long.MAX_VALUE : beforeId);
+            return scan(ps, query, limit, "-", 1);
+        }
+    }
+
+    /** Searches the conversation of two people. */
+    public synchronized MessageSearch.Result searchPrivate(String a, String b, String query, long beforeId, int limit) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT id, time, sender, body, reply_to, edited, recipient FROM private_messages WHERE id < ? AND "
+                        + "((sender = ? AND recipient = ?) OR (sender = ? AND recipient = ?)) ORDER BY id DESC")) {
+            ps.setLong(1, beforeId <= 0 ? Long.MAX_VALUE : beforeId);
+            ps.setString(2, a);
+            ps.setString(3, b);
+            ps.setString(4, b);
+            ps.setString(5, a);
+            return scan(ps, query, limit, null, 7);
+        }
+    }
+
+    /** One message of a room as a search hit (for quotes and "jump to message"), or null. */
+    public synchronized MessageSearch.Hit roomHit(String room, long id) throws SQLException {
+        Stored s = findMessage(id);
+        if (s == null || !s.room().equals(room)) return null;
+        ChatMessage m = s.message();
+        return new MessageSearch.Hit(m.id(), m.time(), m.from(), "-", m.replyTo(), m.edited(), m.text());
+    }
+
+    /** One private message between two people as a hit, or null when it is not part of their conversation. */
+    public synchronized MessageSearch.Hit privateHit(String a, String b, long id) throws SQLException {
+        PrivateMessage m = findPrivate(id);
+        if (m == null) return null;
+        boolean ab = m.from().equalsIgnoreCase(a) && m.to().equalsIgnoreCase(b);
+        boolean ba = m.from().equalsIgnoreCase(b) && m.to().equalsIgnoreCase(a);
+        return ab || ba ? new MessageSearch.Hit(m.id(), m.time(), m.from(), m.to(), m.replyTo(), m.edited(), m.text()) : null;
+    }
+
+    /** The messages around message {@code id} of a room: up to {@code span} before it, itself, up to {@code span} after it. */
+    public synchronized List<MessageSearch.Hit> roomAround(String room, long id, int span) throws SQLException {
+        MessageSearch.Hit target = roomHit(room, id);
+        if (target == null) return null;
+        List<MessageSearch.Hit> result = new ArrayList<>();
+        for (ChatMessage m : messagesBefore(room, id, span)) {
+            result.add(new MessageSearch.Hit(m.id(), m.time(), m.from(), "-", m.replyTo(), m.edited(), m.text()));
+        }
+        result.add(target);
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT id, time, sender, body, reply_to, edited FROM messages WHERE room = ? AND id > ? ORDER BY id ASC LIMIT ?")) {
+            ps.setString(1, room);
+            ps.setLong(2, id);
+            ps.setInt(3, span);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    result.add(new MessageSearch.Hit(rs.getLong(1), rs.getLong(2), rs.getString(3), "-", rs.getLong(5), rs.getInt(6) != 0, rs.getString(4)));
+                }
+            }
+        }
+        return result;
+    }
+
+    /** Same for the conversation of two people. */
+    public synchronized List<MessageSearch.Hit> privateAround(String a, String b, long id, int span) throws SQLException {
+        MessageSearch.Hit target = privateHit(a, b, id);
+        if (target == null) return null;
+        List<MessageSearch.Hit> result = new ArrayList<>();
+        for (PrivateMessage m : privateHistory(a, b, id, span)) {
+            result.add(new MessageSearch.Hit(m.id(), m.time(), m.from(), m.to(), m.replyTo(), m.edited(), m.text()));
+        }
+        result.add(target);
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT id, time, sender, body, reply_to, edited, recipient FROM private_messages WHERE id > ? AND "
+                        + "((sender = ? AND recipient = ?) OR (sender = ? AND recipient = ?)) ORDER BY id ASC LIMIT ?")) {
+            ps.setLong(1, id);
+            ps.setString(2, a);
+            ps.setString(3, b);
+            ps.setString(4, b);
+            ps.setString(5, a);
+            ps.setInt(6, span);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    result.add(new MessageSearch.Hit(rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getString(7), rs.getLong(5), rs.getInt(6) != 0, rs.getString(4)));
+                }
+            }
+        }
+        return result;
+    }
+
+    /** Reads the rows (newest first) until {@code limit} hits are found or the scan limit is reached. */
+    private static MessageSearch.Result scan(PreparedStatement ps, String query, int limit, String fixedTo, int toColumn) throws SQLException {
+        String needle = MessageSearch.fold(query.strip());
+        List<MessageSearch.Hit> hits = new ArrayList<>();
+        long cursor = 0;
+        int scanned = 0;
+        boolean more = false;
+        try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                if (hits.size() >= limit || scanned >= MessageSearch.SCAN_LIMIT) {
+                    more = true; // the row just read is not looked at: the next page starts below the cursor
+                    break;
+                }
+                scanned++;
+                cursor = rs.getLong(1);
+                String text = rs.getString(4);
+                String sender = rs.getString(3);
+                if (MessageSearch.matches(needle, text, sender)) {
+                    hits.add(new MessageSearch.Hit(cursor, rs.getLong(2), sender, fixedTo != null ? fixedTo : rs.getString(toColumn),
+                            rs.getLong(5), rs.getInt(6) != 0, text));
+                }
+            }
+        }
+        java.util.Collections.reverse(hits); // oldest first, like the normal view
+        return new MessageSearch.Result(hits, more, cursor);
+    }
+
+    /** Is there a message in the room older than message {@code id}? */
+    public synchronized boolean hasOlderMessage(String room, long id) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("SELECT 1 FROM messages WHERE room = ? AND id < ? LIMIT 1")) {
+            ps.setString(1, room);
+            ps.setLong(2, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
     }
 
     /** Names of all rooms that have at least one stored message. */

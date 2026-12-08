@@ -21,6 +21,24 @@ final class Alerts {
     private static long lastSound;
     private static byte[] ding;
     private static TrayIcon tray;
+    private static volatile Runnable onActivate;
+
+    /** What to do when the user clicks a desktop notification. */
+    static void onActivate(Runnable action) {
+        onActivate = action;
+    }
+
+    /**
+     * Makes the taskbar button of the NetChat window flash (Windows only; it stops by itself when the window gets
+     * the focus). Uses JNA; if that is missing or fails, nothing happens.
+     */
+    static void flash() {
+        if (onWindows()) WindowsFlash.flash(true);
+    }
+
+    static void stopFlash() {
+        if (onWindows()) WindowsFlash.flash(false);
+    }
 
     /** A soft two-note "ding", made once from sine waves so no sound file is needed. At most once every 1.5 seconds. */
     static void sound() {
@@ -94,6 +112,11 @@ final class Alerts {
             if (GraphicsEnvironment.isHeadless() || !SystemTray.isSupported()) throw new IllegalStateException("the system tray is not available");
             TrayIcon icon = new TrayIcon(icon(), "NetChat");
             icon.setImageAutoSize(true);
+            // Windows fires this when the notification balloon is clicked, and on a double-click on the icon
+            icon.addActionListener(e -> {
+                Runnable r = onActivate;
+                if (r != null) r.run();
+            });
             SystemTray.getSystemTray().add(icon);
             tray = icon;
             return true;

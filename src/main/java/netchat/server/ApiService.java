@@ -230,7 +230,9 @@ final class ApiService {
                         roomMessages(out, me, room, query);
                     } else {
                         requireMethod(method, "POST");
-                        postToRoom(out, me, room, text(body));
+                        Map<String, Object> json = Json.parseObject(new String(body.read(), StandardCharsets.UTF_8));
+                        Object reply = json.get("replyTo");
+                        postToRoom(out, me, room, text(json), reply instanceof Long l ? l : 0);
                     }
                     return;
                 }
@@ -244,9 +246,37 @@ final class ApiService {
                 }
                 default -> { }
             }
-        } else if (seg.length == 3 && seg[0].equals("users") && seg[2].equals("messages")) {
+        } else if (seg.length == 5 && seg[0].equals("rooms") && seg[2].equals("messages")
+                && (seg[4].equals("edit") || seg[4].equals("delete"))) {
+            // POST /rooms/{room}/messages/{id}/edit  {"text":"..."}   and   POST /rooms/{room}/messages/{id}/delete
             requireMethod(method, "POST");
-            privateMessage(out, me, seg[1], text(body));
+            long id = number(seg[3], 0, 0, Long.MAX_VALUE);
+            if (id <= 0) throw new ApiError(400, "Invalid message id");
+            limitWrites(me);
+            String problem = seg[4].equals("edit") ? server.editMessage(me, id, text(body)) : server.deleteMessage(me, id);
+            if (problem != null) throw new ApiError(problem.startsWith("You can only") ? 403 : problem.startsWith("Server") ? 500 : 404, problem);
+            respond(out, 200, Map.of("ok", true));
+            return;
+        } else if (seg.length == 3 && seg[0].equals("users") && seg[2].equals("messages")) {
+            if (method.equals("GET")) {
+                privateHistory(out, me, seg[1], query);
+            } else {
+                requireMethod(method, "POST");
+                Map<String, Object> json = Json.parseObject(new String(body.read(), StandardCharsets.UTF_8));
+                Object reply = json.get("replyTo");
+                privateMessage(out, me, seg[1], text(json), reply instanceof Long l ? l : 0);
+            }
+            return;
+        } else if (seg.length == 5 && seg[0].equals("users") && seg[2].equals("messages")
+                && (seg[4].equals("edit") || seg[4].equals("delete"))) {
+            // POST /users/{name}/messages/{id}/edit {"text"} and .../delete: your own private messages
+            requireMethod(method, "POST");
+            long id = number(seg[3], 0, 0, Long.MAX_VALUE);
+            if (id <= 0) throw new ApiError(400, "Invalid message id");
+            limitWrites(me);
+            String problem = server.direct().change(me, id, seg[4].equals("edit") ? text(body) : null);
+            if (problem != null) throw new ApiError(problem.startsWith("You can only") ? 403 : problem.startsWith("Server") ? 500 : 404, problem);
+            respond(out, 200, Map.of("ok", true));
             return;
         }
         throw new ApiError(404, "No such endpoint");
@@ -346,18 +376,34 @@ final class ApiService {
 
     private void roomMessages(OutputStream out, ApiSession me, String room, Map<String, String> query) throws IOException, ApiError {
         if (!server.canSee(me.name(), room)) throw new ApiError(404, "No such room: " + room);
+        String q = query.get("q");
+        if (q != null && !q.isBlank()) { // search instead of listing
+            searchAnswer(out, me, room, q, query);
+            return;
+        }
         int limit = (int) number(query.get("limit"), 50, 1, 100);
+        ChatServer.RoomPage page;
+        try {
+            page = server.roomHistory(me.name(), room, number(query.get("before"), 0, 0, Long.MAX_VALUE), limit);
+        } catch (java.sql.SQLException e) {
+            throw new ApiError(500, "Server error, try again later");
+        }
+        if (page == null) throw new ApiError(404, "No such room: " + room);
         List<Object> list = new ArrayList<>();
-        for (ChatMessage m : server.recentMessages(room, limit)) {
+        for (ChatMessage m : page.messages()) {
             Map<String, Object> r = new LinkedHashMap<>();
+            r.put("id", m.id());
             r.put("time", m.time());
             r.put("from", m.from());
             r.put("text", m.text());
+            r.put("replyTo", m.replyTo());
+            r.put("edited", m.edited());
             list.add(r);
         }
         Map<String, Object> r = new LinkedHashMap<>();
         r.put("room", room);
         r.put("messages", list);
+        r.put("more", page.more());
         respond(out, 200, r);
     }
 
@@ -386,25 +432,97 @@ final class ApiService {
 
     // ---- writing ---------------------------------------------------------
 
-    private void postToRoom(OutputStream out, ApiSession me, String room, String text) throws IOException, ApiError {
+    private void postToRoom(OutputStream out, ApiSession me, String room, String text, long replyTo) throws IOException, ApiError {
         if (!me.room().equals(room)) {
             throw new ApiError(409, "You are in room " + me.room() + ". Join " + room + " first: POST " + PREFIX + "/rooms/" + room + "/join");
         }
         limitWrites(me);
-        server.broadcast(room, me.name(), text);
+        if (replyTo > 0) {
+            String problem = server.reply(me, replyTo, text);
+            if (problem != null) throw new ApiError(problem.startsWith("Server") ? 500 : 404, problem);
+        } else {
+            server.broadcast(room, me.name(), text);
+        }
         respond(out, 200, Map.of("ok", true));
     }
 
-    private void privateMessage(OutputStream out, ApiSession me, String to, String text) throws IOException, ApiError {
+    private void privateMessage(OutputStream out, ApiSession me, String to, String text, long replyTo) throws IOException, ApiError {
         if (!ChatServer.validName(to)) throw new ApiError(400, "Invalid user name");
         limitWrites(me);
-        switch (server.privateMessage(me.name(), to, text)) {
+        ChatServer.PmResult result = replyTo > 0
+                ? server.direct().send(me, to, text, replyTo) : server.privateMessage(me, to, text);
+        switch (result) {
             case DELIVERED -> respond(out, 200, Map.of("status", "delivered"));
-            case QUEUED -> respond(out, 202, Map.of("status", "queued")); // saved, delivered at their next login
+            case QUEUED -> respond(out, 202, Map.of("status", "queued")); // saved, they read it at their next login
             case NO_SUCH_USER -> throw new ApiError(404, "No such user: " + to);
-            case MAILBOX_FULL -> throw new ApiError(409, to + "'s mailbox is full (" + Database.MAX_OFFLINE_PER_USER + " waiting messages)");
+            case NO_SUCH_MESSAGE -> throw new ApiError(404, "No such message");
+            case SELF -> throw new ApiError(400, "You cannot send a private message to yourself");
+            case TOO_MANY_UNREAD -> throw new ApiError(409, to + " has " + Database.MAX_UNREAD_PER_PAIR + " unread messages from you already");
             case ERROR -> throw new ApiError(500, "Server error, try again later");
         }
+    }
+
+    /** GET .../messages?q=text[&before=cursor]: one page (50) of hits, oldest first; {@code more} and {@code next} for the next page. */
+    private void searchAnswer(OutputStream out, ApiSession me, String scope, String q, Map<String, String> query) throws IOException, ApiError {
+        MessageSearch.Result found;
+        try {
+            found = server.search(me.name(), scope, q, number(query.get("before"), 0, 0, Long.MAX_VALUE));
+        } catch (java.sql.SQLException e) {
+            throw new ApiError(500, "Server error, try again later");
+        }
+        if (found == null) throw new ApiError(404, "No such room or user: " + scope);
+        List<Object> list = new ArrayList<>();
+        for (MessageSearch.Hit h : found.hits()) {
+            Map<String, Object> r = new LinkedHashMap<>();
+            r.put("id", h.id());
+            r.put("time", h.time());
+            r.put("from", h.from());
+            if (!h.to().equals("-")) r.put("to", h.to());
+            r.put("text", h.text());
+            r.put("replyTo", h.replyTo());
+            r.put("edited", h.edited());
+            list.add(r);
+        }
+        Map<String, Object> r = new LinkedHashMap<>();
+        r.put("query", q);
+        r.put("messages", list);
+        r.put("more", found.more());
+        r.put("next", found.cursor()); // pass as before= to continue the search
+        respond(out, 200, r);
+    }
+
+    /** GET /users/{name}/messages[?before=ID]: a page of the conversation with that user (newest first page: no before). */
+    private void privateHistory(OutputStream out, ApiSession me, String peer, Map<String, String> query) throws IOException, ApiError {
+        if (!ChatServer.validName(peer)) throw new ApiError(400, "Invalid user name");
+        String q = query.get("q");
+        if (q != null && !q.isBlank()) {
+            searchAnswer(out, me, "@" + peer, q, query);
+            return;
+        }
+        DirectMessages.Page page;
+        try {
+            page = server.direct().conversation(me.name(), peer, number(query.get("before"), 0, 0, Long.MAX_VALUE));
+        } catch (java.sql.SQLException e) {
+            throw new ApiError(500, "Server error, try again later");
+        }
+        if (page == null) throw new ApiError(404, "No such user: " + peer);
+        List<Object> list = new ArrayList<>();
+        for (Database.PrivateMessage m : page.messages()) {
+            Map<String, Object> r = new LinkedHashMap<>();
+            r.put("id", m.id());
+            r.put("time", m.time());
+            r.put("from", m.from());
+            r.put("to", m.to());
+            r.put("text", m.text());
+            r.put("replyTo", m.replyTo());
+            r.put("edited", m.edited());
+            list.add(r);
+        }
+        Map<String, Object> r = new LinkedHashMap<>();
+        r.put("user", page.peer());
+        r.put("messages", list);
+        r.put("more", page.more());
+        respond(out, 200, r);
     }
 
     private void limitWrites(ApiSession me) throws ApiError {
@@ -413,7 +531,11 @@ final class ApiService {
 
     /** The "text" of the request body: control characters (a line break would split a TCP protocol line) become spaces. */
     private String text(Body body) throws IOException, ApiError, Json.ParseException {
-        String text = Json.string(Json.parseObject(new String(body.read(), StandardCharsets.UTF_8)), "text");
+        return text(Json.parseObject(new String(body.read(), StandardCharsets.UTF_8)));
+    }
+
+    private String text(Map<String, Object> json) throws ApiError {
+        String text = Json.string(json, "text");
         if (text == null) throw new ApiError(400, "Send {\"text\":\"...\"}");
         StringBuilder sb = new StringBuilder(text.length());
         for (int i = 0; i < text.length(); i++) {
@@ -466,7 +588,13 @@ final class ApiService {
         if (query == null || query.isEmpty()) return map;
         for (String pair : query.split("&")) {
             int eq = pair.indexOf('=');
-            if (eq > 0) map.put(pair.substring(0, eq), pair.substring(eq + 1));
+            if (eq > 0) {
+                try {
+                    map.put(pair.substring(0, eq), java.net.URLDecoder.decode(pair.substring(eq + 1), java.nio.charset.StandardCharsets.UTF_8));
+                } catch (IllegalArgumentException e) {
+                    map.put(pair.substring(0, eq), pair.substring(eq + 1));
+                }
+            }
         }
         return map;
     }

@@ -1,6 +1,7 @@
 package netchat.client.gui;
 
 import javafx.animation.KeyFrame;
+import javafx.animation.PauseTransition;
 import javafx.animation.Timeline;
 import javafx.application.Platform;
 import javafx.collections.FXCollections;
@@ -103,16 +104,26 @@ final class ChatView extends BorderPane implements ChatEvents {
     private static final DateTimeFormatter FULL = DateTimeFormatter.ofPattern("EEEE d MMMM yyyy, HH:mm:ss").withZone(ZoneId.systemDefault());
     private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("EEEE d MMMM", Locale.ENGLISH).withZone(ZoneId.systemDefault());
 
-    private enum Kind { MINE, OTHER, PRIVATE_IN, PRIVATE_OUT, SYSTEM, ERROR, ANNOUNCE, DIVIDER, FILE }
+    private enum Kind { MINE, OTHER, PRIVATE_IN, PRIVATE_OUT, SYSTEM, ERROR, ANNOUNCE, DIVIDER, FILE, LOADMORE }
 
     /** One line of the conversation. {@code file} is only set for a received file. */
-    private record Item(Kind kind, String author, String text, long time, boolean history, Path file, boolean mention) {
+    private record Item(Kind kind, String author, String text, long time, boolean history, Path file, boolean mention,
+                        long id, long replyTo, boolean edited, String peer) {
+        Item(Kind kind, String author, String text, long time, boolean history, Path file, boolean mention,
+             long id, long replyTo, boolean edited) {
+            this(kind, author, text, time, history, file, mention, id, replyTo, edited, null);
+        }
+
         Item(Kind kind, String author, String text, long time, boolean history) {
-            this(kind, author, text, time, history, null, false);
+            this(kind, author, text, time, history, null, false, 0, 0, false, null);
         }
 
         Item(Kind kind, String author, String text, long time, boolean history, Path file) {
-            this(kind, author, text, time, history, file, false);
+            this(kind, author, text, time, history, file, false, 0, 0, false, null);
+        }
+
+        Item(Kind kind, String author, String text, long time, boolean history, Path file, boolean mention) {
+            this(kind, author, text, time, history, file, mention, 0, 0, false, null);
         }
     }
 
@@ -132,15 +143,33 @@ final class ChatView extends BorderPane implements ChatEvents {
     private boolean reconnectNote;
     private String lostRoom = LOBBY;
     private String currentRoom = LOBBY;
-    private String privateTarget; // null: messages go to the room
+    private String privateTarget; // null: the window shows the room; otherwise the private conversation with this person
+    private final List<Item> stash = new ArrayList<>(); // the room's messages while a private conversation is shown
+    private boolean pmMore; // older messages of the open conversation exist
+    private boolean roomMore; // older messages of the current room are stored on the server
     private LocalDate lastDay;    // the day of the last message in the list, for date dividers
-    private int windowUnread;
     private final List<String> sent = new ArrayList<>();
     private int sentIndex;
 
     private final ObservableList<Item> items = FXCollections.observableArrayList();
     private final FilteredList<Item> shown = new FilteredList<>(items, i -> true);
     private final ListView<Item> chatList = new ListView<>(shown);
+    // database search: the hits replace the list while they are shown (the room or conversation is kept in items)
+    private final ObservableList<Item> results = FXCollections.observableArrayList();
+    private boolean showingResults;
+    private long searchToken;
+    private long searchCursor;
+    private static final String SEARCH_PROMPT = "Search in this conversation";
+    private boolean jumpMode;   // the list shows the surroundings of one message (a clicked reply quote)
+    private long jumpToken;
+    private long jumpTarget;
+    private long highlightId;  // the message row that is lit up for a while after a jump
+    private final PauseTransition highlightTimer = new PauseTransition(javafx.util.Duration.millis(1000));
+    private final Map<Long, QuoteInfo> quoteCache = new HashMap<>(); // replied-to messages that are not loaded
+    private final Map<Long, String> quotePending = new HashMap<>(); // id -> scope the question was asked in
+    private record QuoteInfo(String from, String text) {}
+    private boolean searchPaging; // the request in flight asks for an older page
+    private final PauseTransition searchDelay = new PauseTransition(javafx.util.Duration.millis(350));
     private final ObservableList<String> userNames = FXCollections.observableArrayList();
     private final ListView<String> userList = new ListView<>(userNames);
     private final ObservableList<String> offlineNames = FXCollections.observableArrayList();
@@ -171,6 +200,10 @@ final class ChatView extends BorderPane implements ChatEvents {
     private final Button attachButton = new Button("Send file…");
     private final Button emojiButton = new Button("☺");
     private final HBox privateChip = new HBox(8);
+    private final HBox replyChip = new HBox(8);
+    private final Label replyChipLabel = new Label();
+    private long replyId;   // the message being answered, or 0
+    private long editId;    // the own message being changed, or 0
     private final Label privateChipLabel = new Label();
     private final HBox searchBar = new HBox(8);
     private final TextField searchField = new TextField();
@@ -277,8 +310,11 @@ final class ChatView extends BorderPane implements ChatEvents {
     /** Called when the window gains or loses the keyboard focus. */
     void windowFocusChanged(boolean focused) {
         if (focused) {
-            windowUnread = 0;
-            app.setUnread(0);
+            Alerts.stopFlash();
+            if (privateTarget != null && connection != null && connected && unreadPrivate.remove(privateTarget) != null) {
+                connection.markPrivateRead(privateTarget); // what came in while the window was in the background is read now
+                userList.refresh();
+            }
             input.requestFocus();
         }
     }
@@ -418,9 +454,18 @@ final class ChatView extends BorderPane implements ChatEvents {
 
         // search bar
         searchField.setId("searchField");
-        searchField.setPromptText("Search in this conversation");
+        searchField.setPromptText(SEARCH_PROMPT);
         HBox.setHgrow(searchField, Priority.ALWAYS);
         searchField.textProperty().addListener((o, a, b) -> applySearch());
+        searchDelay.setOnFinished(e -> runSearch());
+        highlightTimer.setOnFinished(e -> {
+            highlightId = 0;
+            chatList.refresh();
+        });
+        searchField.setOnAction(e -> {
+            searchDelay.stop();
+            runSearch();
+        });
         searchField.setOnKeyPressed(e -> {
             if (e.getCode() == KeyCode.ESCAPE) {
                 searchToggle.setSelected(false);
@@ -473,6 +518,16 @@ final class ChatView extends BorderPane implements ChatEvents {
                 connection.typing();
             }
         });
+        replyChip.setId("replyChip");
+        replyChip.getStyleClass().add("private-chip");
+        Button cancelReply = new Button("Cancel");
+        cancelReply.setId("replyCancel");
+        cancelReply.getStyleClass().add("link-button");
+        cancelReply.setOnAction(e -> cancelCompose(true));
+        replyChip.getChildren().addAll(replyChipLabel, cancelReply);
+        replyChip.setAlignment(Pos.CENTER_LEFT);
+        replyChip.setVisible(false);
+        replyChip.setManaged(false);
         HBox.setHgrow(input, Priority.ALWAYS);
         sendButton.setId("sendButton");
         sendButton.getStyleClass().add("primary");
@@ -504,7 +559,7 @@ final class ChatView extends BorderPane implements ChatEvents {
         typingBar.setOpacity(0);
         typingBar.setMouseTransparent(true);
 
-        VBox box = new VBox(banner, searchBar, chatList, typingBar, transfersPane, privateChip, composer);
+        VBox box = new VBox(banner, searchBar, chatList, typingBar, transfersPane, privateChip, replyChip, composer);
         box.getStyleClass().add("conversation");
         return box;
     }
@@ -537,7 +592,15 @@ final class ChatView extends BorderPane implements ChatEvents {
         sent.add(text);
         if (sent.size() > 30) sent.remove(0);
         sentIndex = sent.size();
-        if (text.startsWith("/")) {
+        if (editId > 0 && !text.startsWith("/")) {
+            if (privateTarget != null) connection.editPrivate(editId, text);
+            else connection.edit(editId, text);
+            cancelCompose(false);
+        } else if (replyId > 0 && !text.startsWith("/")) {
+            if (privateTarget != null) connection.replyPrivate(replyId, text);
+            else connection.reply(replyId, text);
+            cancelCompose(false);
+        } else if (text.startsWith("/")) {
             command(text);
         } else if (privateTarget != null) {
             sendPrivate(privateTarget, text);
@@ -557,6 +620,9 @@ final class ChatView extends BorderPane implements ChatEvents {
             sentIndex = Math.min(sent.size(), sentIndex + 1);
             input.setText(sentIndex == sent.size() ? "" : sent.get(sentIndex));
             input.positionCaret(input.getText().length());
+            e.consume();
+        } else if (e.getCode() == KeyCode.ESCAPE && (replyId > 0 || editId > 0)) {
+            cancelCompose(true);
             e.consume();
         } else if (e.getCode() == KeyCode.ESCAPE && privateTarget != null) {
             setPrivateTarget(null);
@@ -596,23 +662,117 @@ final class ChatView extends BorderPane implements ChatEvents {
     }
 
     private void sendPrivate(String user, String text) {
-        connection.sendPrivate(user, text);
-        add(new Item(Kind.PRIVATE_OUT, "To " + user, text, System.currentTimeMillis(), false));
+        connection.sendPrivate(user, text); // the server answers with the stored message (and its id)
     }
 
+    /** Opens the private conversation with {@code user} (its stored history is loaded), or null to go back to the room. */
     private void setPrivateTarget(String user) {
-        privateTarget = user;
-        if (user != null) unreadPrivate.remove(user);
+        closeSearch();
+        quoteCache.clear();
+        quotePending.clear();
+        cancelCompose(true);
+        if (user == null) {
+            if (privateTarget == null) return;
+            privateTarget = null;
+            items.clear();
+            lastDay = null;
+            List<Item> back = new ArrayList<>(stash);
+            stash.clear();
+            if (roomMore) items.add(new Item(Kind.LOADMORE, "", "", 0, false));
+            for (Item i : back) append(i);
+            unreadRooms.remove(currentRoom);
+            titleLabel.setText("# " + currentRoom);
+            updateSubtitle();
+            roomList.refresh();
+            scrollToEnd();
+        } else {
+            if (privateTarget == null) {
+                for (Item i : items) if (i.kind() != Kind.DIVIDER && i.kind() != Kind.ERROR && !isPrivateKind(i.kind())) stash.add(i);
+            }
+            privateTarget = user;
+            items.clear();
+            lastDay = null;
+            pmMore = false;
+            unreadPrivate.remove(user);
+            titleLabel.setText("@ " + user);
+            subtitleLabel.setText("Private conversation · stored on the server");
+            if (connection != null && connected) connection.privateHistory(user, 0); // also marks it read
+        }
         userList.refresh();
+        offlineList.refresh();
         updateComposer();
         input.requestFocus();
     }
 
+    /** "Load earlier messages": the page before the oldest message shown (of the conversation or of the room). */
+    private void loadEarlier() {
+        if (connection == null || !connected) return;
+        for (Item i : items) {
+            if (i.id() <= 0) continue;
+            if (privateTarget != null && isPrivateKind(i.kind())) {
+                connection.privateHistory(privateTarget, i.id());
+                return;
+            }
+            if (privateTarget == null && (i.kind() == Kind.MINE || i.kind() == Kind.OTHER)) {
+                connection.roomHistory(currentRoom, i.id());
+                return;
+            }
+        }
+    }
+
+    private static String snippet(String text, int max) {
+        String s = text.strip().replaceAll("\\s+", " ");
+        return s.length() > max ? s.substring(0, max - 1) + "…" : s;
+    }
+
+    /** Leaves reply or edit mode. {@code clearText} also empties the input (Cancel, Esc). */
+    private void cancelCompose(boolean clearText) {
+        boolean was = replyId > 0 || editId > 0;
+        replyId = 0;
+        editId = 0;
+        if (was && clearText) input.clear();
+        updateComposer();
+    }
+
+    private void startReplyTo(Item item) {
+        if (connection == null || !connected || item.id() <= 0) return;
+        cancelCompose(true);
+        replyId = item.id();
+        updateComposer();
+        input.requestFocus();
+    }
+
+    private void startEditing(Item item) {
+        if (connection == null || !connected || item.id() <= 0) return;
+        cancelCompose(true);
+        editId = item.id();
+        input.setText(item.text());
+        updateComposer();
+        input.requestFocus();
+        input.positionCaret(item.text().length());
+    }
+
+    private Item findItem(long id) {
+        if (id <= 0) return null;
+        for (Item i : items) if (i.id() == id && isBubble(i.kind())) return i;
+        for (Item i : results) if (i.id() == id && isBubble(i.kind())) return i;
+        return null;
+    }
+
     private void updateComposer() {
+        boolean composing = replyId > 0 || editId > 0;
+        replyChip.setVisible(composing);
+        replyChip.setManaged(composing);
+        if (editId > 0) {
+            replyChipLabel.setText("Editing your message (Enter to save, Esc to cancel)");
+        } else if (replyId > 0) {
+            Item o = findItem(replyId);
+            replyChipLabel.setText(o == null ? "Replying to a message" : "Replying to " + o.author() + ": " + snippet(o.text(), 50));
+        }
         boolean priv = privateTarget != null;
         privateChip.setVisible(priv);
         privateChip.setManaged(priv);
-        privateChipLabel.setText(priv ? "Private message to " + privateTarget : "");
+        privateChipLabel.setText(priv ? "Private conversation with " + privateTarget : "");
         input.setPromptText(priv ? "Message " + privateTarget + " (only they will see it)" : "Message # " + currentRoom);
     }
 
@@ -699,15 +859,15 @@ final class ChatView extends BorderPane implements ChatEvents {
     }
 
     /** Starts a message that quotes another one: "@bob (re: "the first words…") ". Messages are one line, so the quote is short. */
-    private void startReply(String author, String text, boolean isPrivate) {
+    private void confirmDeleteMessage(Item item) {
         if (connection == null || !connected) return;
-        String snippet = text.strip().replaceAll("\\s+", " ");
-        if (snippet.length() > 40) snippet = snippet.substring(0, 39) + "…";
-        if (isPrivate) setPrivateTarget(author); // a private message is answered privately
-        String quote = (isPrivate ? "" : "@" + author + " ") + "(re: \"" + snippet + "\") ";
-        input.setText(quote);
-        input.requestFocus();
-        input.positionCaret(quote.length());
+        Alert alert = new Alert(Alert.AlertType.CONFIRMATION, snippet(item.text(), 80), ButtonType.OK, ButtonType.CANCEL);
+        alert.setHeaderText(isPrivateKind(item.kind()) ? "Delete this message for both of you?" : "Delete this message for everybody?");
+        themed(alert);
+        alert.showAndWait().filter(b -> b == ButtonType.OK).ifPresent(b -> {
+            if (isPrivateKind(item.kind())) connection.deletePrivate(item.id());
+            else connection.deleteMessage(item.id());
+        });
     }
 
     private void confirmDeleteRoom(String room) {
@@ -778,7 +938,7 @@ final class ChatView extends BorderPane implements ChatEvents {
         themed(dialog);
         CheckBox sound = new CheckBox("Play a sound when a message arrives while the window is in the background");
         sound.setSelected(app.setting("sound"));
-        CheckBox count = new CheckBox("Show the number of unread messages in the window title");
+        CheckBox count = new CheckBox("Flash the taskbar button when a message arrives while the window is in the background (Windows)");
         count.setSelected(app.setting("notify"));
         // radio buttons, not a drop-down: a drop-down opens in its own window, which does not get the theme
         javafx.scene.control.ToggleGroup toastGroup = new javafx.scene.control.ToggleGroup();
@@ -869,11 +1029,218 @@ final class ChatView extends BorderPane implements ChatEvents {
     }
 
     private void applySearch() {
-        String q = searchToggle.isSelected() ? searchField.getText().strip().toLowerCase(Locale.ROOT) : "";
-        shown.setPredicate(q.isEmpty() ? i -> true
-                : i -> i.kind() != Kind.DIVIDER && (i.text().toLowerCase(Locale.ROOT).contains(q)
-                        || i.author().toLowerCase(Locale.ROOT).contains(q)));
-        if (q.isEmpty()) scrollToEnd();
+        searchDelay.stop();
+        boolean on = searchToggle.isSelected();
+        String q = on ? searchField.getText().strip() : "";
+        if (q.isEmpty()) {
+            if (on && jumpMode) return; // the surroundings of a message stay until something is searched or the bar is closed
+            leaveResults();
+            shown.setPredicate(i -> true);
+            scrollToEnd();
+        } else if (connection != null && connected) {
+            shown.setPredicate(i -> true);
+            searchDelay.playFromStart(); // the server searches everything that is stored, a moment after typing stops
+        } else { // offline: filter what is in the window
+            leaveResults();
+            String needle = q.toLowerCase(Locale.ROOT);
+            shown.setPredicate(i -> i.kind() != Kind.DIVIDER && (i.text().toLowerCase(Locale.ROOT).contains(needle)
+                    || i.author().toLowerCase(Locale.ROOT).contains(needle)));
+        }
+    }
+
+    private void closeSearch() {
+        if (!searchToggle.isSelected() && !showingResults) return;
+        searchToggle.setSelected(false);
+        toggleSearch();
+    }
+
+    private void runSearch() {
+        String q = searchField.getText().strip();
+        if (!searchToggle.isSelected() || q.isEmpty() || connection == null || !connected) return;
+        if (q.length() > 100) q = q.substring(0, 100);
+        searchToken++;
+        searchPaging = false;
+        connection.search(searchToken, privateTarget != null ? "@" + privateTarget : currentRoom, 0, q);
+    }
+
+    private void leaveResults() {
+        searchToken++; // answers still on their way are ignored
+        if (!showingResults) return;
+        showingResults = false;
+        endJump();
+        chatList.setItems(shown);
+        results.clear();
+    }
+
+    private void searchOlder() {
+        String q = searchField.getText().strip();
+        if (q.length() > 100) q = q.substring(0, 100);
+        if (!showingResults || searchCursor <= 0 || connection == null || !connected || q.isEmpty()) return;
+        searchToken++;
+        searchPaging = true;
+        connection.search(searchToken, privateTarget != null ? "@" + privateTarget : currentRoom, searchCursor, q);
+    }
+
+    private Item resultItem(SearchLine l) {
+        if (privateTarget != null) {
+            boolean own = l.from().equalsIgnoreCase(me);
+            return new Item(own ? Kind.PRIVATE_OUT : Kind.PRIVATE_IN, l.from(), l.text(), l.time(), false, null, false,
+                    l.id(), l.replyTo(), l.edited(), privateTarget);
+        }
+        return new Item(l.from().equalsIgnoreCase(me) ? Kind.MINE : Kind.OTHER, l.from(), l.text(), l.time(), false, null, false,
+                l.id(), l.replyTo(), l.edited());
+    }
+
+    private List<Item> withDividers(List<SearchLine> lines) {
+        List<Item> page = new ArrayList<>();
+        LocalDate day = null;
+        for (SearchLine l : lines) { // oldest first, with a divider whenever the day changes
+            LocalDate d = dayOf(l.time());
+            if (!d.equals(day)) {
+                page.add(new Item(Kind.DIVIDER, "", dayLabel(d), l.time(), false));
+                day = d;
+            }
+            page.add(resultItem(l));
+        }
+        return page;
+    }
+
+    private String currentScope() {
+        return privateTarget != null ? "@" + privateTarget : currentRoom;
+    }
+
+    private void requestQuote(long id) {
+        if (connection == null || !connected || quotePending.containsKey(id)) return;
+        quotePending.put(id, currentScope());
+        connection.quote(currentScope(), id);
+    }
+
+    @Override
+    public void quoted(long id, long time, String from, String text) {
+        Platform.runLater(() -> {
+            if (quotePending.remove(id) == null) return; // the conversation has changed meanwhile
+            quoteCache.put(id, new QuoteInfo(from, text));
+            chatList.refresh();
+        });
+    }
+
+    @Override
+    public void noQuote(long id) {
+        Platform.runLater(() -> {
+            if (quotePending.remove(id) != null) {
+                quoteCache.put(id, null); // deleted
+                chatList.refresh();
+            } else if (id == jumpTarget) {
+                jumpTarget = 0;
+                addError("That message does not exist any more.");
+            }
+        });
+    }
+
+    /** A click on a reply quote: scroll to the original, or fetch its surroundings when it is not loaded. */
+    private void jumpTo(long id) {
+        for (Item o : chatList.getItems()) {
+            if (o.id() == id && isBubble(o.kind())) {
+                scrollToAndLight(chatList.getItems().indexOf(o), id, false);
+                return;
+            }
+        }
+        if (connection == null || !connected) return;
+        jumpToken = ++searchToken;
+        jumpTarget = id;
+        connection.around(jumpToken, currentScope(), id);
+    }
+
+    private void showSurroundings(List<SearchLine> lines) {
+        long target = jumpTarget;
+        jumpTarget = 0;
+        if (!searchToggle.isSelected()) {
+            searchToggle.setSelected(true); // opens the search bar; Close brings the conversation back
+            toggleSearch();
+        }
+        searchField.clear();
+        searchField.setPromptText("Messages around the one you chose. Type to search, or Close to go back");
+        jumpMode = true;
+        showingResults = true;
+        highlightId = target; // before the list changes: the cells that are created now already know what to light up
+        chatList.setItems(results);
+        results.setAll(withDividers(lines));
+        int index = -1;
+        for (int i = 0; i < results.size(); i++) {
+            if (results.get(i).id() == target && isBubble(results.get(i).kind())) index = i;
+        }
+        searchCursor = 0;
+        scrollToAndLight(index, target, true);
+    }
+
+    private void endJump() {
+        if (!jumpMode) return;
+        jumpMode = false;
+        searchField.setPromptText(SEARCH_PROMPT);
+    }
+
+    /**
+     * Scrolls to a row and lights it up for a moment. {@code fresh}: the list has just been filled, so its cells are
+     * created with the highlight already known; otherwise the cells that exist are refreshed.
+     */
+    private void scrollToAndLight(int index, long id, boolean fresh) {
+        highlightId = id;
+        highlightTimer.stop();
+        highlightTimer.setDuration(javafx.util.Duration.millis(Long.getLong("netchat.flash.ms", 1000))); // the property is for tests
+        highlightTimer.playFromStart();
+        if (!fresh) chatList.refresh();
+        if (index >= 0) {
+            // ListView only estimates where a far row is while the rows in between have not been measured: scroll,
+            // let it lay out, and scroll again until the row is where it should be
+            Platform.runLater(() -> chatList.scrollTo(Math.max(0, index - 3)));
+            for (int ms : new int[] {40, 120, 250}) {
+                PauseTransition again = new PauseTransition(javafx.util.Duration.millis(ms));
+                again.setOnFinished(e -> chatList.scrollTo(Math.max(0, index - 3)));
+                again.play();
+            }
+        }
+    }
+
+    @Override
+    public void searchResults(long token, List<SearchLine> lines, boolean more, long cursor) {
+        Platform.runLater(() -> {
+            if (token != searchToken) return; // an older question
+            if (token == jumpToken && jumpTarget > 0) {
+                showSurroundings(lines);
+                return;
+            }
+            if (!searchToggle.isSelected()) return; // a closed search
+            boolean first = !searchPaging || !showingResults;
+            if (first) {
+                endJump();
+                showingResults = true;
+                results.clear();
+                chatList.setItems(results);
+            }
+            searchCursor = more ? cursor : 0;
+            List<Item> page = withDividers(lines);
+            LocalDate day = lines.isEmpty() ? null : dayOf(lines.get(lines.size() - 1).time());
+            if (first) {
+                if (lines.isEmpty()) {
+                    page.add(new Item(Kind.SYSTEM, "", "No messages found for \"" + searchField.getText().strip() + "\"", System.currentTimeMillis(), false));
+                }
+                if (more) page.add(0, new Item(Kind.LOADMORE, "", "", 0, false));
+                results.setAll(page);
+                Platform.runLater(() -> chatList.scrollTo(results.size() - 1));
+            } else {
+                // an older page goes in front; the divider of a day that continues is not repeated
+                results.removeIf(o -> o.kind() == Kind.LOADMORE);
+                int firstDivider = -1;
+                for (int i = 0; i < results.size(); i++) if (results.get(i).kind() == Kind.DIVIDER) { firstDivider = i; break; }
+                if (day != null && firstDivider >= 0 && dayOf(results.get(firstDivider).time()).equals(day)) results.remove(firstDivider);
+                if (more) page.add(0, new Item(Kind.LOADMORE, "", "", 0, false));
+                // the note "n result(s)" stays where it is; the new page goes right after it
+                int at = !results.isEmpty() && results.get(0).kind() == Kind.SYSTEM ? 1 : 0;
+                results.addAll(at, page);
+                int pos = Math.max(0, at + page.size() - 1);
+                Platform.runLater(() -> chatList.scrollTo(pos));
+            }
+        });
     }
 
     private void refreshLists() {
@@ -913,10 +1280,34 @@ final class ChatView extends BorderPane implements ChatEvents {
             }
         }
         items.add(item);
-        if (items.size() > MAX_ITEMS) items.remove(0, items.size() - MAX_ITEMS);
+        if (items.size() > MAX_ITEMS) {
+            items.remove(0, items.size() - MAX_ITEMS);
+            // the oldest messages were dropped from the window: they can be loaded again from the server
+            if (items.get(0).kind() != Kind.LOADMORE) items.add(0, new Item(Kind.LOADMORE, "", "", 0, false));
+            if (privateTarget != null) pmMore = true;
+            else roomMore = true;
+        }
     }
 
+    private static boolean isPrivateKind(Kind k) {
+        return k == Kind.PRIVATE_IN || k == Kind.PRIVATE_OUT;
+    }
+
+    /**
+     * Adds an item to what is shown. While a private conversation is open, messages of the room are kept aside
+     * (and counted as unread for the room) and come back when the room is shown again; private messages of other
+     * people are not shown (they only count as unread).
+     */
     private void add(Item item) {
+        if (privateTarget != null && item.kind() != Kind.ERROR && !isPrivateKind(item.kind())) {
+            stash.add(item);
+            if (item.kind() == Kind.OTHER && !item.history()) {
+                unreadRooms.merge(currentRoom, 1, Integer::sum);
+                roomList.refresh();
+            }
+            return;
+        }
+        if (privateTarget == null && isPrivateKind(item.kind())) return;
         append(item);
         scrollToEnd();
     }
@@ -933,13 +1324,17 @@ final class ChatView extends BorderPane implements ChatEvents {
         add(new Item(Kind.ERROR, "", text, System.currentTimeMillis(), false));
     }
 
-    /** Starts a new conversation in {@code room}: the old messages go, private messages stay. */
+    /** Shows {@code room} from scratch (the server sends its history next); a private conversation is closed. */
     private void resetConversation(String room) {
-        List<Item> keep = new ArrayList<>();
-        for (Item i : items) if (i.kind() == Kind.PRIVATE_IN || i.kind() == Kind.PRIVATE_OUT) keep.add(i);
+        closeSearch();
+        quoteCache.clear();
+        quotePending.clear();
+        privateTarget = null;
+        roomMore = false;
+        stash.clear();
         items.clear();
         lastDay = null;
-        for (Item i : keep) append(i);
+        cancelCompose(true);
         currentRoom = room;
         followRoom(room);
         unreadRooms.remove(room);
@@ -1075,6 +1470,9 @@ final class ChatView extends BorderPane implements ChatEvents {
     private final class MessageCell extends ListCell<Item> {
         MessageCell() {
             setPrefWidth(0); // never wider than the list, so long text wraps
+            // Messages are not selectable. Without this, pressing the mouse selects the cell, the cell rebuilds its
+            // content, and the release lands on the new content: the click on a link or "Load earlier" got lost.
+            addEventFilter(javafx.scene.input.MouseEvent.MOUSE_PRESSED, javafx.scene.input.MouseEvent::consume);
         }
 
         @Override
@@ -1083,10 +1481,15 @@ final class ChatView extends BorderPane implements ChatEvents {
             if (empty || item == null) {
                 setGraphic(null);
                 setContextMenu(null);
+                getStyleClass().removeAll("hoverable", "flash");
                 return;
             }
             setGraphic(render(item));
-            if (item.kind() == Kind.DIVIDER) {
+            getStyleClass().remove("hoverable"); // only real messages light up under the mouse
+            if (isBubble(item.kind())) getStyleClass().add("hoverable");
+            getStyleClass().remove("flash");
+            if (highlightId > 0 && item.id() == highlightId && isBubble(item.kind())) getStyleClass().add("flash");
+            if (item.kind() == Kind.DIVIDER || item.kind() == Kind.LOADMORE) {
                 setContextMenu(null);
                 return;
             }
@@ -1097,10 +1500,17 @@ final class ChatView extends BorderPane implements ChatEvents {
                 Clipboard.getSystemClipboard().setContent(content);
             });
             ContextMenu menu = new ContextMenu(copy);
-            if (item.kind() == Kind.OTHER || item.kind() == Kind.PRIVATE_IN) {
+            if ((item.kind() == Kind.OTHER || item.kind() == Kind.MINE || isPrivateKind(item.kind())) && item.id() > 0) {
                 MenuItem reply = new MenuItem("Reply");
-                reply.setOnAction(e -> startReply(item.author(), item.text(), item.kind() == Kind.PRIVATE_IN));
+                reply.setOnAction(e -> startReplyTo(item));
                 menu.getItems().add(0, reply);
+                if (item.kind() == Kind.MINE || item.kind() == Kind.PRIVATE_OUT) {
+                    MenuItem edit = new MenuItem("Edit");
+                    edit.setOnAction(e -> startEditing(item));
+                    MenuItem delete = new MenuItem("Delete");
+                    delete.setOnAction(e -> confirmDeleteMessage(item));
+                    menu.getItems().addAll(1, List.of(edit, delete));
+                }
             }
             setContextMenu(menu);
         }
@@ -1108,7 +1518,7 @@ final class ChatView extends BorderPane implements ChatEvents {
         /** True if the message before this one is from the same person a moment ago: then no name, time or avatar. */
         private boolean continuation(Item item) {
             int index = getIndex();
-            if (index <= 0 || index - 1 >= shown.size() || searchToggle.isSelected()) return false;
+            if (index <= 0 || showingResults || index - 1 >= shown.size()) return false;
             Item prev = shown.get(index - 1);
             return isBubble(prev.kind()) && prev.kind() == item.kind() && prev.author().equals(item.author())
                     && prev.history() == item.history() && item.time() - prev.time() < SAME_SENDER_MS && item.time() >= prev.time();
@@ -1130,6 +1540,16 @@ final class ChatView extends BorderPane implements ChatEvents {
                 }
                 case FILE -> {
                     return fileCard(item);
+                }
+                case LOADMORE -> {
+                    Label more = new Label(showingResults ? "Older results" : "Load earlier messages");
+                    more.getStyleClass().add("msg-link");
+                    more.setCursor(Cursor.HAND);
+                    more.setOnMouseClicked(e -> { if (showingResults) searchOlder(); else loadEarlier(); });
+                    HBox row = new HBox(more);
+                    row.setAlignment(Pos.CENTER);
+                    row.setPadding(new Insets(6, 0, 6, 0));
+                    return row;
                 }
                 case SYSTEM, ERROR, ANNOUNCE -> {
                     Label body = new Label(item.text());
@@ -1159,12 +1579,46 @@ final class ChatView extends BorderPane implements ChatEvents {
             if (item.history()) bubble.getStyleClass().add("bubble-history");
             if (item.mention()) bubble.getStyleClass().add("bubble-mention");
             if (!again) {
-                String who = item.kind() == Kind.PRIVATE_IN ? item.author() + " (private)" : item.author();
+                String who = item.author();
                 Label head = new Label(who + "   " + CLOCK.format(Instant.ofEpochMilli(item.time())));
                 head.getStyleClass().add("msg-head");
                 bubble.getChildren().add(head);
             }
+            if (item.replyTo() > 0) {
+                Item original = findItem(item.replyTo());
+                String quoteText;
+                boolean clickable = true;
+                if (original != null) {
+                    quoteText = "↩ " + original.author() + ": " + snippet(original.text(), 70);
+                } else if (quoteCache.containsKey(item.replyTo())) {
+                    QuoteInfo info = quoteCache.get(item.replyTo());
+                    if (info == null) {
+                        quoteText = "↩ the original message was deleted";
+                        clickable = false;
+                    } else {
+                        quoteText = "↩ " + info.from() + ": " + snippet(info.text(), 70);
+                    }
+                } else {
+                    quoteText = "↩ loading the original message…";
+                    clickable = false;
+                    requestQuote(item.replyTo());
+                }
+                Label quote = new Label(quoteText);
+                quote.getStyleClass().add("reply-quote");
+                quote.setMaxWidth(Double.MAX_VALUE);
+                if (clickable) {
+                    quote.setCursor(Cursor.HAND);
+                    final long target = item.replyTo();
+                    quote.setOnMouseClicked(e -> jumpTo(target));
+                }
+                bubble.getChildren().add(quote);
+            }
             bubble.getChildren().add(body(item.text()));
+            if (item.edited()) {
+                Label tag = new Label("(edited)");
+                tag.getStyleClass().add("edited-tag");
+                bubble.getChildren().add(tag);
+            }
             bubble.maxWidthProperty().bind(chatList.widthProperty().multiply(0.70));
             Tooltip.install(bubble, new Tooltip(FULL.format(Instant.ofEpochMilli(item.time()))));
 
@@ -1612,10 +2066,7 @@ final class ChatView extends BorderPane implements ChatEvents {
     /** Tells the user about a message while the window is in the background. */
     private void notifyArrival(String title, String text, boolean sound, boolean mentioned) {
         if (app.stage().isFocused()) return;
-        if (app.setting("notify")) {
-            windowUnread++;
-            app.setUnread(windowUnread);
-        }
+        if (app.setting("notify")) Alerts.flash();
         if (sound && app.setting("sound")) Alerts.sound();
         String mode = app.choice("toastMode", "mention"); // desktop notifications: by default only for @mentions
         if (sound && (mode.equals("all") || mode.equals("mention") && mentioned)) Alerts.toast(title, text);
@@ -1679,13 +2130,13 @@ final class ChatView extends BorderPane implements ChatEvents {
     }
 
     @Override
-    public void message(String from, String text) {
+    public void message(long id, String from, long replyTo, String text) {
         long now = System.currentTimeMillis();
         boolean mine = from.equalsIgnoreCase(me);
         boolean mentioned = !mine && mention.matcher(text).find();
         Platform.runLater(() -> {
             if (typingUntil.remove(from) != null) updateTypingBar();
-            add(new Item(mine ? Kind.MINE : Kind.OTHER, from, text, now, false, null, mentioned));
+            add(new Item(mine ? Kind.MINE : Kind.OTHER, from, text, now, false, null, mentioned, id, replyTo, false));
             if (!mine && (mentioned || !isMuted(currentRoom))) {
                 notifyArrival((mentioned ? "Mention in # " : "# ") + currentRoom + " · " + from, text, true, mentioned);
             }
@@ -1693,21 +2144,194 @@ final class ChatView extends BorderPane implements ChatEvents {
     }
 
     @Override
-    public void history(String from, String text) {
-        long now = System.currentTimeMillis();
-        Platform.runLater(() -> add(new Item(from.equalsIgnoreCase(me) ? Kind.MINE : Kind.OTHER, from, text, now, true)));
+    public void history(long id, String from, long replyTo, boolean edited, long time, String text) {
+        Platform.runLater(() -> add(new Item(from.equalsIgnoreCase(me) ? Kind.MINE : Kind.OTHER, from, text, time, true, null, false,
+                id, replyTo, edited)));
     }
 
     @Override
-    public void privateMessage(String from, String text, long sentAt) {
-        long time = sentAt == 0 ? System.currentTimeMillis() : sentAt;
+    public void historyEnd(String room, boolean more) {
         Platform.runLater(() -> {
-            add(new Item(Kind.PRIVATE_IN, from, text, time, false));
-            if (!from.equalsIgnoreCase(privateTarget) || !app.stage().isFocused()) {
-                unreadPrivate.merge(from, 1, Integer::sum);
-                userList.refresh();
+            if (!room.equals(currentRoom)) return;
+            roomMore = more;
+            if (more && privateTarget == null && (items.isEmpty() || items.get(0).kind() != Kind.LOADMORE)) {
+                items.add(0, new Item(Kind.LOADMORE, "", "", 0, false));
             }
-            notifyArrival(from + " (private)", text, sentAt == 0, false);
+        });
+    }
+
+    @Override
+    public void roomHistory(String room, List<RoomLine> lines, boolean more) {
+        Platform.runLater(() -> {
+            if (!room.equals(currentRoom)) return; // the user has moved on
+            List<Item> older = new ArrayList<>();
+            java.util.Set<Long> loaded = new java.util.HashSet<>();
+            for (RoomLine l : lines) {
+                loaded.add(l.id());
+                older.add(new Item(l.from().equalsIgnoreCase(me) ? Kind.MINE : Kind.OTHER, l.from(), l.text(), l.time(), true, null, false,
+                        l.id(), l.replyTo(), l.edited()));
+            }
+            roomMore = more;
+            if (privateTarget != null) { // the room is kept aside: put the page in front of it
+                stash.removeIf(i -> loaded.contains(i.id()) && isBubble(i.kind()));
+                stash.addAll(0, older);
+                return;
+            }
+            List<Item> all = new ArrayList<>(older);
+            Item oldFirst = null;
+            for (Item i : items) {
+                if (i.kind() == Kind.DIVIDER || i.kind() == Kind.LOADMORE) continue;
+                if (isBubble(i.kind()) && loaded.contains(i.id())) continue;
+                if (oldFirst == null) oldFirst = i;
+                all.add(i);
+            }
+            items.clear();
+            lastDay = null;
+            if (more) items.add(new Item(Kind.LOADMORE, "", "", 0, false));
+            for (Item i : all) append(i);
+            if (oldFirst != null) {
+                int at = items.indexOf(oldFirst); // keep the message that was at the top where it is
+                Platform.runLater(() -> chatList.scrollTo(Math.max(0, at - 1)));
+            }
+        });
+    }
+
+    @Override
+    public void messageEdited(long id, String text) {
+        Platform.runLater(() -> {
+            if (privateTarget != null) {
+                for (int i = 0; i < stash.size(); i++) {
+                    Item o = stash.get(i);
+                    if (o.id() == id && isBubble(o.kind())) stash.set(i, edited(o, text));
+                }
+            } else {
+                editInList(id, text, false);
+            }
+        });
+    }
+
+    @Override
+    public void messageDeleted(long id) {
+        Platform.runLater(() -> {
+            if (privateTarget != null) stash.removeIf(o -> o.id() == id && isBubble(o.kind()));
+            else removeFromList(id, false);
+        });
+    }
+
+    @Override
+    public void privateMessage(long id, String from, String to, long time, long replyTo, String text) {
+        boolean mine = from.equalsIgnoreCase(me);
+        String peer = mine ? to : from;
+        Platform.runLater(() -> {
+            boolean viewing = peer.equalsIgnoreCase(privateTarget);
+            if (viewing) {
+                add(new Item(mine ? Kind.PRIVATE_OUT : Kind.PRIVATE_IN, from, text, time, false, null, false, id, replyTo, false, peer));
+            }
+            if (mine) return;
+            if (viewing && app.stage().isFocused()) {
+                connection.markPrivateRead(peer); // the conversation is open: it is read already
+            } else {
+                unreadPrivate.merge(peer, 1, Integer::sum);
+                userList.refresh();
+                offlineList.refresh();
+            }
+            notifyArrival(from + " (private)", text, true, false);
+        });
+    }
+
+    @Override
+    public void privateEdited(long id, String text) {
+        Platform.runLater(() -> editInList(id, text, true));
+    }
+
+    @Override
+    public void privateDeleted(long id) {
+        Platform.runLater(() -> removeFromList(id, true));
+    }
+
+    private static Item edited(Item o, String text) {
+        return new Item(o.kind(), o.author(), text, o.time(), o.history(), o.file(), o.mention(), o.id(), o.replyTo(), true, o.peer());
+    }
+
+    private void editInList(long id, String text, boolean privateOnes) {
+        quoteCache.remove(id); // replies that show it ask for the new text
+        for (int i = 0; i < items.size(); i++) {
+            Item o = items.get(i);
+            if (o.id() == id && isBubble(o.kind()) && isPrivateKind(o.kind()) == privateOnes) {
+                items.set(i, edited(o, text));
+                break;
+            }
+        }
+        for (int i = 0; i < results.size(); i++) {
+            Item o = results.get(i);
+            if (o.id() == id && isBubble(o.kind()) && isPrivateKind(o.kind()) == privateOnes) results.set(i, edited(o, text));
+        }
+        chatList.refresh(); // answers that quote it show the new text
+    }
+
+    private void removeFromList(long id, boolean privateOnes) {
+        quoteCache.put(id, null); // replies to it now say the original was deleted
+        items.removeIf(o -> o.id() == id && isBubble(o.kind()) && isPrivateKind(o.kind()) == privateOnes);
+        results.removeIf(o -> o.id() == id && isBubble(o.kind()) && isPrivateKind(o.kind()) == privateOnes);
+        for (int i = results.size() - 1; i >= 0; i--) { // a day with no hit left loses its divider
+            if (results.get(i).kind() == Kind.DIVIDER && (i == results.size() - 1 || results.get(i + 1).kind() == Kind.DIVIDER)) results.remove(i);
+        }
+        if (editId == id || replyId == id) cancelCompose(true);
+        chatList.refresh();
+    }
+
+    @Override
+    public void privateHistory(String peer, List<PrivateLine> lines, boolean more) {
+        Platform.runLater(() -> {
+            if (!peer.equalsIgnoreCase(privateTarget)) return; // the user has moved on
+            List<Item> all = new ArrayList<>();
+            java.util.Set<Long> loaded = new java.util.HashSet<>();
+            for (PrivateLine l : lines) {
+                loaded.add(l.id());
+                boolean own = l.from().equalsIgnoreCase(me);
+                all.add(new Item(own ? Kind.PRIVATE_OUT : Kind.PRIVATE_IN, l.from(), l.text(), l.time(), false, null, false,
+                        l.id(), l.replyTo(), l.edited(), peer));
+            }
+            Item oldFirst = null;
+            for (Item i : items) {
+                if (!isPrivateKind(i.kind())) continue;
+                if (oldFirst == null) oldFirst = i;
+                if (!loaded.contains(i.id())) all.add(i); // newer ones (arrived live, or earlier pages)
+            }
+            all.sort(java.util.Comparator.comparingLong(Item::id));
+            pmMore = more;
+            items.clear();
+            lastDay = null;
+            if (more) items.add(new Item(Kind.LOADMORE, "", "", 0, false));
+            for (Item i : all) append(i);
+            unreadPrivate.remove(peer);
+            userList.refresh();
+            offlineList.refresh();
+            if (oldFirst == null) {
+                scrollToEnd();
+            } else {
+                int at = items.indexOf(oldFirst); // keep the message that was at the top where it is
+                Platform.runLater(() -> chatList.scrollTo(Math.max(0, at - 1)));
+            }
+        });
+    }
+
+    @Override
+    public void unreadPrivate(Map<String, Integer> perSender) {
+        Platform.runLater(() -> {
+            unreadPrivate.clear();
+            unreadPrivate.putAll(perSender);
+            if (privateTarget != null) unreadPrivate.remove(privateTarget);
+            userList.refresh();
+            offlineList.refresh();
+            if (perSender.isEmpty()) return;
+            StringBuilder sb = new StringBuilder();
+            for (Map.Entry<String, Integer> e : perSender.entrySet()) {
+                if (sb.length() > 0) sb.append(", ");
+                sb.append(e.getKey()).append(" (").append(e.getValue()).append(")");
+            }
+            addSystem("Unread private messages from " + sb + ". Double-click a name to open the conversation.");
+            notifyArrival("Private messages", "Unread messages from " + sb, true, false);
         });
     }
 

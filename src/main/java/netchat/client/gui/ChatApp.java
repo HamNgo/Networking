@@ -1,5 +1,6 @@
 package netchat.client.gui;
 
+import javafx.application.Platform;
 import javafx.application.Application;
 import javafx.scene.Parent;
 import javafx.scene.Scene;
@@ -19,13 +20,12 @@ public final class ChatApp extends Application {
     private Scene scene;
     private boolean dark;
     private ChatView chat; // the chat that is showing, or null
-    private String baseTitle = "NetChat";
 
     @Override
     public void start(Stage primaryStage) {
         this.stage = primaryStage;
         this.dark = pref("dark", "false").equals("true");
-        stage.setTitle("NetChat");
+        stage.setTitle(TITLE);
         stage.setMinWidth(860);
         stage.setMinHeight(560);
         scene = new Scene(new LoginView(this, null), 1040, 700);
@@ -36,6 +36,21 @@ public final class ChatApp extends Application {
         });
         stage.setScene(scene);
         stage.show();
+        // a click on the Windows notification (or a double-click on the tray icon) brings the window back
+        Alerts.onActivate(() -> Platform.runLater(this::raiseWindow));
+    }
+
+    /** Fixed window title: the flashing taskbar button is found by it (see Alerts.flash). */
+    static final String TITLE = "NetChat";
+
+    /** Shows the window again if it is minimized or behind others, and gives it the focus. */
+    void raiseWindow() {
+        if (stage.isIconified()) stage.setIconified(false);
+        stage.show();
+        stage.setAlwaysOnTop(true); // Windows is more willing to bring a window forward when it is briefly on top
+        stage.toFront();
+        stage.requestFocus();
+        stage.setAlwaysOnTop(false);
     }
 
     @Override
@@ -50,20 +65,11 @@ public final class ChatApp extends Application {
             chat = null;
         }
         show(new LoginView(this, message));
-        stage.setTitle("NetChat");
     }
 
     void showChat(ChatView view, String userName) {
         chat = view;
-        baseTitle = "NetChat — " + userName;
         show(view);
-        stage.setTitle(baseTitle);
-    }
-
-    /** The window title with the number of unread messages in front, for example "(3) NetChat — alice". */
-    void setUnread(int count) {
-        if (chat == null) return;
-        stage.setTitle(count > 0 ? "(" + count + ") " + baseTitle : baseTitle);
     }
 
     /** Opens a web address in the user's browser, or a file or folder with its default program. */
