@@ -38,6 +38,7 @@ import java.util.concurrent.TimeUnit;
  *   POST /api/v1/rooms/{room}/messages   {"text"}              (you must be in that room)
  *   POST /api/v1/rooms/{room}/join
  *   POST /api/v1/users/{name}/messages   {"text"}              (private message)
+ *   GET /api/v1/blocks, POST /api/v1/users/{name}/block and /unblock (blocked senders)
  *   GET  /api/v1/events[?after=N&amp;wait=25]                     (new messages, long polling)
  * </pre>
  * Everything except login and register needs the header {@code Authorization: Bearer <token>}.
@@ -92,6 +93,11 @@ final class ApiService {
     private final RateWindow loginAttempts = new RateWindow(30, 60_000);
     private final RateWindow registrations = new RateWindow(10, 10 * 60_000);
     private final Semaphore pollers = new Semaphore(MAX_POLLERS);
+
+    /** The program confirmed events (by asking for the next ones): the stored private messages among them count as read. */
+    void privateAcknowledged(String user, List<long[]> events) {
+        server.direct().acknowledged(user, events);
+    }
 
     ApiService(ChatServer server) {
         this.server = server;
@@ -168,6 +174,11 @@ final class ApiService {
                     requireMethod(method, "POST");
                     end(me);
                     respond(out, 200, Map.of("ok", true));
+                    return;
+                }
+                case "blocks" -> { // GET /blocks: the people you blocked
+                    requireMethod(method, "GET");
+                    respond(out, 200, Map.of("blocked", new ArrayList<Object>(server.blockedBy(me.name()))));
                     return;
                 }
                 case "me" -> {
@@ -255,6 +266,14 @@ final class ApiService {
             limitWrites(me);
             String problem = seg[4].equals("edit") ? server.editMessage(me, id, text(body)) : server.deleteMessage(me, id);
             if (problem != null) throw new ApiError(problem.startsWith("You can only") ? 403 : problem.startsWith("Server") ? 500 : 404, problem);
+            respond(out, 200, Map.of("ok", true));
+            return;
+        } else if (seg.length == 3 && seg[0].equals("users") && (seg[2].equals("block") || seg[2].equals("unblock"))) {
+            // POST /users/{name}/block and .../unblock
+            requireMethod(method, "POST");
+            limitWrites(me);
+            String problem = seg[2].equals("block") ? server.block(me, seg[1]) : server.unblock(me, seg[1]);
+            if (problem != null) throw new ApiError(problem.startsWith("Server") ? 500 : problem.startsWith("No such") || problem.contains("not on your") ? 404 : 400, problem);
             respond(out, 200, Map.of("ok", true));
             return;
         } else if (seg.length == 3 && seg[0].equals("users") && seg[2].equals("messages")) {
@@ -458,6 +477,7 @@ final class ApiService {
             case NO_SUCH_MESSAGE -> throw new ApiError(404, "No such message");
             case SELF -> throw new ApiError(400, "You cannot send a private message to yourself");
             case TOO_MANY_UNREAD -> throw new ApiError(409, to + " has " + Database.MAX_UNREAD_PER_PAIR + " unread messages from you already");
+            case BLOCKED -> throw new ApiError(403, to + " is not accepting messages from you");
             case ERROR -> throw new ApiError(500, "Server error, try again later");
         }
     }

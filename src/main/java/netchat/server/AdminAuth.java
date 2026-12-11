@@ -33,6 +33,7 @@ final class AdminAuth {
     private static final String ALPHABET = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no look-alikes (0/O, 1/l/I)
     private static final int GENERATED_LENGTH = 14;
     private static final int MAX_PASSWORD_LENGTH = 200;
+    private static final int MIN_PASSWORD_LENGTH = 8;
     private static final int MAX_FAILURES = 5;
     private static final long BLOCK_MS = 60_000;
     private static final long FORGET_FAILURES_MS = 10 * 60_000;
@@ -44,46 +45,82 @@ final class AdminAuth {
         long blockedUntil;
     }
 
-    private final byte[] salt;
-    private final byte[] hash;
-    private final int iterations;
+    /** The password as a salted hash. Replaced as a whole when the password is changed. */
+    private record Credentials(byte[] salt, byte[] hash, int iterations) {
+    }
+
+    private volatile Credentials credentials;
+    private final Database db;
+    private final boolean fromEnvironment;
     private final ConcurrentHashMap<String, Failures> failures = new ConcurrentHashMap<>();
     // Checking a password takes about 0.3 s on purpose. The dashboard sends the same header with every
     // request, so a header that was just verified is remembered for a few minutes (only its SHA-256).
     private final ConcurrentHashMap<String, Long> acceptedHeaders = new ConcurrentHashMap<>();
 
     AdminAuth(Database db, boolean reset) throws SQLException {
+        this.db = db;
         String fromEnv = System.getenv(ENV_VAR);
         if (fromEnv != null && !fromEnv.isEmpty()) {
             if (fromEnv.length() < 8) {
                 throw new IllegalArgumentException(ENV_VAR + " must have at least 8 characters");
             }
-            salt = PasswordHasher.newSalt();
-            iterations = PasswordHasher.ITERATIONS;
-            hash = PasswordHasher.hash(fromEnv, salt, iterations);
+            fromEnvironment = true;
+            byte[] salt = PasswordHasher.newSalt();
+            credentials = new Credentials(salt, PasswordHasher.hash(fromEnv, salt, PasswordHasher.ITERATIONS), PasswordHasher.ITERATIONS);
             NetUtil.log("Admin password: taken from the " + ENV_VAR + " environment variable");
             return;
         }
 
+        fromEnvironment = false;
         String stored = reset ? null : db.getSetting(SETTING);
         if (stored != null) {
             String[] p = stored.split(":");
-            iterations = Integer.parseInt(p[0]);
-            salt = HexFormat.of().parseHex(p[1]);
-            hash = HexFormat.of().parseHex(p[2]);
+            credentials = new Credentials(HexFormat.of().parseHex(p[1]), HexFormat.of().parseHex(p[2]), Integer.parseInt(p[0]));
             NetUtil.log("Admin password: loaded from the database (user name: " + USER + ")");
         } else {
             String generated = generatePassword();
-            salt = PasswordHasher.newSalt();
-            iterations = PasswordHasher.ITERATIONS;
-            hash = PasswordHasher.hash(generated, salt, iterations);
-            db.setSetting(SETTING, iterations + ":" + HexFormat.of().formatHex(salt) + ":" + HexFormat.of().formatHex(hash));
+            credentials = store(generated);
             NetUtil.log("==============================================================");
             NetUtil.log("ADMIN PASSWORD (shown only this once): " + generated);
             NetUtil.log("User name for the web dashboard: " + USER);
             NetUtil.log("Write it down. If you lose it, start the server once with --reset-admin-password");
             NetUtil.log("==============================================================");
         }
+    }
+
+    /** Hashes the password with a new salt and saves the hash in the database. */
+    private Credentials store(String password) throws SQLException {
+        byte[] salt = PasswordHasher.newSalt();
+        int iterations = PasswordHasher.ITERATIONS;
+        byte[] hash = PasswordHasher.hash(password, salt, iterations);
+        db.setSetting(SETTING, iterations + ":" + HexFormat.of().formatHex(salt) + ":" + HexFormat.of().formatHex(hash));
+        return new Credentials(salt, hash, iterations);
+    }
+
+    /**
+     * Changes the admin password while the server runs (RMI "passwd"). The old password must be given again
+     * and is throttled like a login. The dashboard's remembered headers are forgotten, so the old password
+     * stops working there at once. Admin sessions that are already open stay open.
+     */
+    void changePassword(String host, String oldPassword, String newPassword) throws AuthException {
+        if (fromEnvironment) {
+            throw new AuthException("The admin password comes from the " + ENV_VAR
+                    + " environment variable. Change that variable and restart the server.");
+        }
+        checkPassword(host, oldPassword);
+        if (newPassword == null || newPassword.length() < MIN_PASSWORD_LENGTH) {
+            throw new AuthException("The new password needs at least " + MIN_PASSWORD_LENGTH + " characters");
+        }
+        if (newPassword.length() > MAX_PASSWORD_LENGTH) throw new AuthException("The new password is too long");
+        if (newPassword.equals(oldPassword)) throw new AuthException("The new password is the same as the old one");
+        try {
+            credentials = store(newPassword);
+        } catch (SQLException e) {
+            NetUtil.log("Admin password could not be saved: " + e.getMessage());
+            throw new AuthException("The password could not be saved (database error), it was not changed");
+        }
+        acceptedHeaders.clear();
+        NetUtil.log("Admin password changed from " + host);
     }
 
     private static String generatePassword() {
@@ -95,7 +132,8 @@ final class AdminAuth {
 
     private boolean verify(String password) {
         if (password == null || password.isEmpty() || password.length() > MAX_PASSWORD_LENGTH) return false;
-        return MessageDigest.isEqual(PasswordHasher.hash(password, salt, iterations), hash);
+        Credentials c = credentials;
+        return MessageDigest.isEqual(PasswordHasher.hash(password, c.salt(), c.iterations()), c.hash());
     }
 
     // ---- RMI -------------------------------------------------------------

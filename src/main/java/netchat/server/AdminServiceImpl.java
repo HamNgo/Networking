@@ -105,6 +105,12 @@ public class AdminServiceImpl extends UnicastRemoteObject implements AdminServic
     }
 
     @Override
+    public void changePassword(String oldPassword, String newPassword) throws RemoteException, netchat.common.AuthException {
+        check();
+        server.adminAuth().changePassword(loginHost, oldPassword, newPassword);
+    }
+
+    @Override
     public void logout() throws RemoteException {
         check();
         NetUtil.log("Admin logged out (" + loginHost + ")");

@@ -95,6 +95,19 @@ public class Database implements AutoCloseable {
                       joined_at INTEGER NOT NULL,
                       PRIMARY KEY (room, member)
                     )""");
+            st.execute("""
+                    CREATE TABLE IF NOT EXISTS resume_tokens (
+                      hash     TEXT PRIMARY KEY,
+                      username TEXT NOT NULL COLLATE NOCASE,
+                      expires  INTEGER NOT NULL
+                    )""");
+            st.execute("""
+                    CREATE TABLE IF NOT EXISTS blocks (
+                      owner   TEXT NOT NULL COLLATE NOCASE,
+                      blocked TEXT NOT NULL COLLATE NOCASE,
+                      PRIMARY KEY (owner, blocked)
+                    )""");
+            st.execute("DELETE FROM resume_tokens WHERE expires < " + System.currentTimeMillis());
             st.execute("CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room, id)");
             st.execute("CREATE INDEX IF NOT EXISTS idx_offline_recipient ON offline_messages(recipient)");
         }
@@ -192,6 +205,28 @@ public class Database implements AutoCloseable {
         run("DELETE FROM rooms WHERE name = ? AND is_private = 0", room);
     }
 
+    // ---- blocked senders (see Blocks) ----------------------------------------------
+
+    public synchronized List<String[]> loadBlocks() throws SQLException {
+        List<String[]> result = new ArrayList<>();
+        try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT owner, blocked FROM blocks")) {
+            while (rs.next()) result.add(new String[]{rs.getString(1), rs.getString(2)});
+        }
+        return result;
+    }
+
+    public synchronized void addBlock(String owner, String blocked) {
+        run("INSERT OR IGNORE INTO blocks(owner, blocked) VALUES (?, ?)", owner, blocked);
+    }
+
+    public synchronized void removeBlock(String owner, String blocked) {
+        run("DELETE FROM blocks WHERE owner = ? AND blocked = ?", owner, blocked);
+    }
+
+    public synchronized void deleteBlocksOf(String account) {
+        run("DELETE FROM blocks WHERE owner = ? OR blocked = ?", account, account);
+    }
+
     private void run(String sql, String... args) {
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             for (int i = 0; i < args.length; i++) ps.setString(i + 1, args[i]);
@@ -246,12 +281,54 @@ public class Database implements AutoCloseable {
         run("DELETE FROM messages WHERE room = ?", room);
     }
 
+    // ---- resume tokens: let a client log in again after a lost connection without keeping the password ----------
+
+    /** How long a resume token works (the GUI keeps it in memory only). */
+    public static final long RESUME_MILLIS = 24L * 60 * 60 * 1000;
+    private static final java.security.SecureRandom RANDOM = new java.security.SecureRandom();
+
+    private static String hashOf(String token) {
+        try {
+            return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(token.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Makes a new token for the account. Only its SHA-256 is stored, so the database cannot be used to log in. */
+    public synchronized String createResumeToken(String user) throws SQLException {
+        byte[] bytes = new byte[32];
+        RANDOM.nextBytes(bytes);
+        String token = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+        exec("DELETE FROM resume_tokens WHERE expires < ?", System.currentTimeMillis());
+        exec("INSERT INTO resume_tokens(hash, username, expires) VALUES (?, ?, ?)", hashOf(token), user, System.currentTimeMillis() + RESUME_MILLIS);
+        return token;
+    }
+
+    /** The account a resume token belongs to, or null when it is unknown or expired. */
+    public synchronized String userForResumeToken(String token) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT u.username FROM resume_tokens t JOIN users u ON u.username = t.username WHERE t.hash = ? AND t.expires > ?")) {
+            ps.setString(1, hashOf(token));
+            ps.setLong(2, System.currentTimeMillis());
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
+        }
+    }
+
+    public synchronized void deleteResumeToken(String token) throws SQLException {
+        exec("DELETE FROM resume_tokens WHERE hash = ?", hashOf(token));
+    }
+
     /** Deletes an account (case-insensitive). Returns false if there was no such account. */
     public synchronized boolean deleteUser(String name) throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement("DELETE FROM users WHERE username = ?")) {
             ps.setString(1, name);
             boolean existed = ps.executeUpdate() > 0;
             if (existed) {
+                exec("DELETE FROM resume_tokens WHERE username = ?", name);
                 // Private conversations of a deleted account must not be seen by whoever registers the name next.
                 try (PreparedStatement del = conn.prepareStatement("DELETE FROM private_messages WHERE recipient = ? OR sender = ?")) {
                     del.setString(1, name);

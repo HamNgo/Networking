@@ -72,7 +72,7 @@ public class AdminConsole {
         }
 
         System.out.println("Logged in as admin on " + host);
-        System.out.println("Commands: users | kick <user> [reason] | deluser <user> | delroom <room> | say <text> | stats | quit");
+        System.out.println("Commands: users | kick <user> [reason] | deluser <user> | delroom <room> | say <text> | passwd | stats | quit");
         try {
             String line;
             while ((line = in.readLine()) != null) {
@@ -114,6 +114,23 @@ public class AdminConsole {
                             } else {
                                 admin.broadcast(line.substring(4).strip());
                                 System.out.println("Announcement sent");
+                            }
+                        }
+                        case "passwd" -> {
+                            String oldPassword = ChatClient.readPassword(in, "Current admin password: ");
+                            String first = ChatClient.readPassword(in, "New admin password (at least 8 characters): ");
+                            String second = ChatClient.readPassword(in, "New admin password again: ");
+                            if (oldPassword == null || first == null || second == null) {
+                                System.out.println("Cancelled");
+                            } else if (!first.equals(second)) {
+                                System.out.println("The two new passwords are not the same, nothing changed.");
+                            } else {
+                                try {
+                                    admin.changePassword(oldPassword, first);
+                                    System.out.println("Admin password changed. Use the new one from now on (also for the dashboard).");
+                                } catch (AuthException e) {
+                                    System.out.println("! " + e.getMessage());
+                                }
                             }
                         }
                         case "stats" -> System.out.println(admin.stats());

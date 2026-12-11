@@ -129,6 +129,12 @@ public class ChatClient {
             else if (line.startsWith("/edit ")) connection.send("EDIT " + line.substring(6).strip());
             else if (line.startsWith("/delete ")) connection.send("DELETE " + line.substring(8).strip());
             else if (line.equals("/offline")) connection.send("ACCOUNTS");
+            else if (line.startsWith("/block ")) connection.block(line.substring(7).strip());
+            else if (line.startsWith("/unblock ")) connection.unblock(line.substring(9).strip());
+            else if (line.equals("/blocked")) {
+                showBlocks = true;
+                connection.blocks();
+            }
             else if (line.startsWith("/w ")) connection.send("PM " + line.substring(3).strip());
             else if (line.startsWith("/roomhist ")) connection.send("ROOMHIST " + line.substring(10).strip());
             else if (line.startsWith("/search ")) {
@@ -151,7 +157,7 @@ public class ChatClient {
             else if (line.equals("/send")) System.out.println("! Usage: /send <user> <file>");
             else if (line.matches("/(accept|reject|cancel)")) System.out.println("! Usage: " + line + " <id>");
             else if (line.startsWith("/")) System.out.println("! Unknown command. Try /w <user> <text>, /who [room], "
-                    + "/join <room>, /leave, /rooms, /private <room>, /invite <user> [room], /remove <user> [room], /leaveroom [room], /delroom [room], /members [room], /offline, /reply <id> <text>, /edit <id> <text>, /delete <id>, /send <user> <file>, /accept <id>, /reject <id>, /cancel <id>, /quit");
+                    + "/join <room>, /leave, /rooms, /private <room>, /invite <user> [room], /remove <user> [room], /leaveroom [room], /delroom [room], /members [room], /offline, /block <user>, /unblock <user>, /blocked, /reply <id> <text>, /edit <id> <text>, /delete <id>, /send <user> <file>, /accept <id>, /reject <id>, /cancel <id>, /quit");
             else connection.sendPublic(line);
         }
         connection.quit(); // sends QUIT and lets the server's last lines (BYE) print
@@ -176,6 +182,7 @@ public class ChatClient {
         return stdin.readLine();
     }
 
+    private static volatile boolean showBlocks; // the next BLOCKS line is the answer to /blocked
     private static volatile String[] lastSearch;
     private static volatile long searchCursor;
 
@@ -290,6 +297,12 @@ public class ChatClient {
             List<String> items = new ArrayList<>();
             for (Account a : offline) items.add(a.name() + (a.lastSeen() == 0 ? " (never)" : " (last seen " + new java.util.Date(a.lastSeen()) + ")"));
             System.out.println("* Offline: " + (items.isEmpty() ? "nobody" : String.join(", ", items)));
+        }
+
+        @Override public void blocks(List<String> names) {
+            if (!showBlocks) return; // the list also arrives after login and every change, without being asked for
+            showBlocks = false;
+            System.out.println("* Blocked: " + (names.isEmpty() ? "nobody" : String.join(", ", names)));
         }
 
         @Override public void members(String room, String owner, List<String> names) {

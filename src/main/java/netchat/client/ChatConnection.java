@@ -66,6 +66,7 @@ public final class ChatConnection {
     private final int port;
     private Thread reader;
     private volatile boolean loggedIn;
+    private volatile String userName;
     private volatile boolean closing;
     private volatile MulticastSocket multicast;
 
@@ -163,6 +164,11 @@ public final class ChatConnection {
     }
 
     // ---- what the user can do --------------------------------------------
+
+    /** Logs in again with the token of an earlier session (see resumeToken()), without the password. */
+    public void resume(String name, String token) {
+        send("RESUME " + name + " " + token);
+    }
 
     public void login(String name, String password, boolean register) {
         send((register ? "REGISTER " : "LOGIN ") + name + " " + password);
@@ -263,6 +269,11 @@ public final class ChatConnection {
         send("PRESENCE");
     }
 
+    /** Asks the server to send PRESENCE, ROOMS and ACCOUNTS by itself whenever they change (instead of polling). */
+    public void watchLists() {
+        send("WATCH on");
+    }
+
     /** Tells the room that you are typing (send at most every few seconds while the user types). */
     public void typing() {
         send("TYPING");
@@ -276,6 +287,19 @@ public final class ChatConnection {
     /** Asks for the accounts that are offline, with their last seen time. Answer: accounts(). */
     public void accounts() {
         send("ACCOUNTS");
+    }
+
+    /** Blocks a person: you no longer get their messages, private messages and file offers. */
+    public void block(String user) {
+        send("BLOCK " + user);
+    }
+
+    public void unblock(String user) {
+        send("UNBLOCK " + user);
+    }
+
+    public void blocks() {
+        send("BLOCKS");
     }
 
     /** Creates a private room (invite-only) and moves you into it. */
@@ -359,6 +383,63 @@ public final class ChatConnection {
         }
     }
 
+    // ---- UDP heartbeat ------------------------------------------------------
+
+    /**
+     * Sends a small UDP datagram to the server every few seconds and waits for its answer. TCP alone only notices a
+     * dead network (Wi-Fi gone, cable out, computer asleep at the other end) after a very long time; when the answers
+     * stop for the heartbeat timeout, the connection is treated as lost, so the program can reconnect. If no answer
+     * ever comes (UDP blocked) nothing happens: the heartbeat is then only a bonus.
+     */
+    private void startHeartbeat(String key) {
+        String name = userName;
+        if (name == null) return;
+        Thread t = new Thread(() -> {
+            try (DatagramSocket udp = new DatagramSocket()) {
+                InetAddress server = InetAddress.getByName(host);
+                byte[] data = (Protocol.HB_REQUEST + " " + name + " " + key).getBytes(StandardCharsets.UTF_8);
+                long interval = Protocol.heartbeatIntervalMillis();
+                long timeout = Protocol.heartbeatTimeoutMillis();
+                long lastAck = 0;
+                byte[] buf = new byte[64];
+                while (!closing) {
+                    udp.send(new DatagramPacket(data, data.length, server, Protocol.DISCOVERY_PORT));
+                    long next = System.currentTimeMillis() + interval;
+                    while (!closing) {
+                        long wait = next - System.currentTimeMillis();
+                        if (wait <= 0) break;
+                        udp.setSoTimeout((int) wait);
+                        try {
+                            DatagramPacket reply = new DatagramPacket(buf, buf.length);
+                            udp.receive(reply);
+                            if (new String(reply.getData(), 0, reply.getLength(), StandardCharsets.UTF_8).strip().equals(Protocol.HB_REPLY)) {
+                                lastAck = System.currentTimeMillis();
+                            }
+                        } catch (java.net.SocketTimeoutException e) {
+                            break;
+                        }
+                    }
+                    if (lastAck > 0 && System.currentTimeMillis() - lastAck > timeout && !closing) {
+                        // not "closing": the reader then reports the lost connection like any other
+                        try {
+                            socket.setSoLinger(true, 0);
+                        } catch (IOException ignored) {
+                        }
+                        try {
+                            socket.close();
+                        } catch (IOException ignored) {
+                        }
+                        return;
+                    }
+                }
+            } catch (IOException e) {
+                // no heartbeat possible (for example no route): the connection works without it
+            }
+        }, "heartbeat");
+        t.setDaemon(true);
+        t.start();
+    }
+
     // ---- lines in and out ------------------------------------------------
 
     FileTransfers files() {
@@ -384,7 +465,10 @@ public final class ChatConnection {
             while ((line = in.readLine()) != null) {
                 String[] p = split2(line);
                 switch (p[0]) {
+                    case "TOKEN" -> events.resumeToken(p[1].strip());
+                    case "HEARTBEAT" -> startHeartbeat(p[1].strip());
                     case "OK" -> {
+                        userName = p[1].strip();
                         loggedIn = true;
                         events.loggedIn(p[1]);
                     }
@@ -506,6 +590,7 @@ public final class ChatConnection {
                         events.roomList(list);
                     }
                     case "ACCOUNTS" -> events.accounts(parseAccounts(p[1]));
+                    case "BLOCKS" -> events.blocks(p[1].isBlank() ? List.of() : Arrays.asList(p[1].strip().split(",")));
                     case "ACTIVITY" -> {
                         String[] a = p[1].split(" ");
                         events.activity(a[0], a.length > 1 && a[1].equals("m"));
@@ -586,8 +671,17 @@ public final class ChatConnection {
                 multicast = socket;
                 socket.setReuseAddress(true); // several clients may run on one machine
                 socket.bind(new InetSocketAddress(Protocol.MCAST_PORT));
-                socket.joinGroup(new InetSocketAddress(InetAddress.getByName(Protocol.MCAST_GROUP), Protocol.MCAST_PORT),
-                        NetUtil.multicastInterface());
+                InetSocketAddress group = new InetSocketAddress(InetAddress.getByName(Protocol.MCAST_GROUP), Protocol.MCAST_PORT);
+                int joined = 0;
+                for (java.net.NetworkInterface ni : NetUtil.multicastInterfaces()) { // every usable adapter: the server may send on any
+                    try {
+                        socket.joinGroup(group, ni);
+                        joined++;
+                    } catch (IOException e) {
+                        // this adapter does not accept the group; the next one may
+                    }
+                }
+                if (joined == 0) throw new IOException("no network adapter with an IPv4 address accepted the multicast group");
                 byte[] buf = new byte[1024];
                 while (!closing) {
                     DatagramPacket p = new DatagramPacket(buf, buf.length);

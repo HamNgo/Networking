@@ -15,6 +15,21 @@ public final class Protocol {
     public static final String DISCOVER_REQUEST = "NETCHAT_DISCOVER";
     public static final String DISCOVER_REPLY = "NETCHAT_SERVER"; // followed by: <tcpPort> <httpPort>
 
+    // UDP heartbeat (sent to DISCOVERY_PORT): "NETCHAT_HB <name> <key>", answered with "NETCHAT_HBACK". The key comes
+    // from the server after login ("HEARTBEAT key"). Each side drops the connection after HEARTBEAT_TIMEOUT of silence.
+    public static final String HB_REQUEST = "NETCHAT_HB";
+    public static final String HB_REPLY = "NETCHAT_HBACK";
+
+    /** How often a client sends a heartbeat (milliseconds). The property exists for tests. */
+    public static long heartbeatIntervalMillis() {
+        return Long.getLong("netchat.hb.intervalMs", 5_000L);
+    }
+
+    /** How long either side waits without hearing from the other before it treats the connection as dead. */
+    public static long heartbeatTimeoutMillis() {
+        return Long.getLong("netchat.hb.timeoutMs", 20_000L);
+    }
+
     public static final int MAX_LINE = 2000;
 
     // File transfer: data travels as Base64 text lines. 1024 bytes become 1368 characters, which must

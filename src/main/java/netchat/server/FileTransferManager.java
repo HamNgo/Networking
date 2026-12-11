@@ -122,6 +122,7 @@ final class FileTransferManager {
         if (programUser) problem = p[1] + " is a program using the REST API and cannot receive files";
         else if (recipient == null) problem = "No such user: " + p[1];
         else if (recipient == sender) problem = "You cannot send a file to yourself";
+        else if (server.isBlocked(recipient.name(), sender.name())) problem = p[1] + " is not accepting files from you";
         else if (size < 1 || size > Protocol.MAX_FILE_SIZE)
             problem = "File size must be between 1 byte and " + (Protocol.MAX_FILE_SIZE / (1024 * 1024)) + " MB";
         else if (filename == null) problem = "Invalid file name";
@@ -235,7 +236,7 @@ final class FileTransferManager {
             return;
         }
         t.lastActivity = System.currentTimeMillis();
-        t.recipient.send("FILE_DATA " + t.id + " " + base64);
+        t.recipient.sendWaiting("FILE_DATA " + t.id + " " + base64);
     }
 
     /** FILE_END id sha256 */

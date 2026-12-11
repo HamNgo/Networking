@@ -50,17 +50,29 @@ public class ChatServer {
     public static final String LOBBY = "lobby";
 
     /** What happened to a private message. */
-    public enum PmResult { DELIVERED, QUEUED, NO_SUCH_USER, NO_SUCH_MESSAGE, TOO_MANY_UNREAD, SELF, ERROR }
+    public enum PmResult { DELIVERED, QUEUED, NO_SUCH_USER, NO_SUCH_MESSAGE, TOO_MANY_UNREAD, SELF, BLOCKED, ERROR }
 
     private final ConcurrentHashMap<String, ChatUser> users = new ConcurrentHashMap<>();
     private final Map<String, Deque<ChatMessage>> histories = new HashMap<>(); // per room, guarded by itself
     private final Set<String> knownRooms = ConcurrentHashMap.newKeySet(); // public rooms
     private final PrivateRooms privateRooms;
+    private final Blocks blocks;
     private final Map<String, String> publicOwners = new ConcurrentHashMap<>(); // public room -> creator (older rooms have none)
     private final AtomicLong totalConnections = new AtomicLong();
     private final AtomicLong totalMessages = new AtomicLong();
     private final long startedAt = System.currentTimeMillis();
     private final ExecutorService pool = Executors.newCachedThreadPool();
+    private final TcpLimits limits = new TcpLimits();
+    private final java.util.concurrent.ScheduledExecutorService scheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "server-timer");
+        t.setDaemon(true);
+        return t;
+    });
+    private final java.util.concurrent.atomic.AtomicBoolean pushPending = new java.util.concurrent.atomic.AtomicBoolean();
+
+    TcpLimits limits() {
+        return limits;
+    }
     private final MulticastAnnouncer announcer = new MulticastAnnouncer();
     private final int tcpPort;
     private final Database db;
@@ -76,12 +88,63 @@ public class ChatServer {
         this.direct = new DirectMessages(this, db);
         this.adminAuth = new AdminAuth(db, resetAdminPassword);
         this.privateRooms = new PrivateRooms(db);
+        this.blocks = new Blocks(db);
         knownRooms.add(LOBBY);
         for (String r : db.roomsWithHistory()) { // rooms and their history survive a restart
             if (!privateRooms.exists(r)) knownRooms.add(r);
         }
         publicOwners.putAll(db.loadPublicRooms());
         knownRooms.addAll(publicOwners.keySet()); // also rooms that have an owner but no message yet
+        long timeout = Protocol.heartbeatTimeoutMillis();
+        long sweep = Math.max(500, Math.min(5_000, timeout / 4));
+        scheduler.scheduleWithFixedDelay(this::dropSilentClients, sweep, sweep, java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
+
+    // ---- heartbeat and presence push ---------------------------------------------
+
+    /** A UDP heartbeat arrived (see UdpDiscoveryService). True when name and key belong to a connected user. */
+    boolean heartbeat(String name, String key) {
+        return users.get(name) instanceof ClientHandler h && h.heartbeat(key);
+    }
+
+    /** Disconnects users who sent heartbeats before but have been silent for too long (dead Wi-Fi, frozen computer). */
+    private void dropSilentClients() {
+        try {
+            long now = System.currentTimeMillis();
+            long timeout = Protocol.heartbeatTimeoutMillis();
+            for (ChatUser u : new ArrayList<>(users.values())) {
+                if (u instanceof ClientHandler h && h.heartbeatExpired(now, timeout)) h.connectionLost();
+            }
+        } catch (RuntimeException e) {
+            NetUtil.log("Heartbeat check failed: " + e);
+        }
+    }
+
+    /**
+     * Who is online, in which room, or the room list changed: tells every client that asked for it (WATCH) in a
+     * moment (changes that come together are sent as one update).
+     */
+    void presenceChanged() {
+        if (pushPending.compareAndSet(false, true)) {
+            scheduler.schedule(this::pushLists, 300, java.util.concurrent.TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private void pushLists() {
+        pushPending.set(false);
+        try {
+            String accounts = null;
+            for (ChatUser u : new ArrayList<>(users.values())) {
+                if (u instanceof ClientHandler h && h.watching()) {
+                    if (accounts == null) accounts = accountsLine();
+                    h.send("PRESENCE " + presenceLine(h.name()));
+                    h.send("ROOMS " + roomsLine(h.name()));
+                    h.send("ACCOUNTS " + accounts);
+                }
+            }
+        } catch (RuntimeException e) {
+            NetUtil.log("Presence update failed: " + e);
+        }
     }
 
     ApiService api() {
@@ -127,6 +190,21 @@ public class ChatServer {
         return db.authenticate(name, password);
     }
 
+    /** A token with which this account can log in again without the password (after a lost connection). */
+    String issueResumeToken(String account) throws SQLException {
+        return db.createResumeToken(account);
+    }
+
+    /** The account a resume token belongs to (it must be the claimed name), or null. */
+    String resume(String name, String token) throws SQLException {
+        String account = db.userForResumeToken(token);
+        return account != null && account.equalsIgnoreCase(name) ? account : null;
+    }
+
+    void endSession(String token) throws SQLException {
+        db.deleteResumeToken(token);
+    }
+
     // ---- shared state ----------------------------------------------------
 
     FileTransferManager files() {
@@ -144,13 +222,16 @@ public class ChatServer {
     }
 
     boolean register(String name, ChatUser handler) {
-        return users.putIfAbsent(name, handler) == null;
+        boolean ok = users.putIfAbsent(name, handler) == null;
+        if (ok) presenceChanged();
+        return ok;
     }
 
     void unregister(String name, ChatUser handler) {
         if (users.remove(name, handler)) {
             db.touchLastSeen(name);
             systemToRoom(handler.room(), name + " left the chat", null);
+            presenceChanged();
         }
     }
 
@@ -185,6 +266,7 @@ public class ChatServer {
         String line = "MSG " + msg.id() + " " + from + " " + replyTo + " " + text;
         boolean isPrivate = privateRooms.exists(room);
         for (ChatUser h : users.values()) {
+            if (blocks.isBlocked(h.name(), from)) continue; // that person blocked the sender
             if (h.room().equals(room)) h.send(line);
             else if (!isPrivate || privateRooms.isMember(room, h.name())) {
                 // for the unread badge and the sound; " m" = this message mentions the user (@name)
@@ -279,6 +361,48 @@ public class ChatServer {
         return direct.send(from, to, text, 0);
     }
 
+    // ---- blocking ------------------------------------------------------------------
+
+    boolean isBlocked(String owner, String who) {
+        return blocks.isBlocked(owner, who);
+    }
+
+    /** {@code BLOCKS a,b,c}: the people this user has blocked. */
+    String blocksLine(String user) {
+        return "BLOCKS " + String.join(",", blocks.list(user));
+    }
+
+    /** Blocks an account. Returns an error text, or null on success. */
+    String block(ChatUser user, String who) {
+        String account;
+        try {
+            account = db.findAccountName(who);
+        } catch (SQLException e) {
+            NetUtil.log("Database error (block): " + e.getMessage());
+            return "Server error, try again later";
+        }
+        if (account == null) return "No such user: " + who;
+        String problem = blocks.add(user.name(), account);
+        if (problem != null) return problem;
+        direct.markRead(user.name(), account); // their stored private messages no longer count as unread
+        user.send(blocksLine(user.name()));
+        user.send("SYS You blocked " + account + ". Use /unblock " + account + " to undo it");
+        return null;
+    }
+
+    /** Removes a block. Returns an error text, or null on success. */
+    String unblock(ChatUser user, String who) {
+        String name = blocks.remove(user.name(), who);
+        if (name == null) return who + " is not on your block list";
+        user.send(blocksLine(user.name()));
+        user.send("SYS You unblocked " + name);
+        return null;
+    }
+
+    List<String> blockedBy(String user) {
+        return blocks.list(user);
+    }
+
     void countMessage() {
         totalMessages.incrementAndGet();
     }
@@ -321,6 +445,7 @@ public class ChatServer {
         user.send("ROOM " + room);
         sendHistory(user, room);
         systemToRoom(room, user.name() + " joined the room", user);
+        presenceChanged();
         return null;
     }
 
@@ -467,6 +592,7 @@ public class ChatServer {
         String problem = privateRooms.add(room, account);
         if (problem != null) return problem;
         systemToRoom(room, account + " was added to the room by " + by.name(), null);
+        presenceChanged();
         String hint = by.name() + " added you to the private room #" + room + ". Join it with /join " + room;
         ChatUser target = find(account);
         if (target != null) {
@@ -496,6 +622,7 @@ public class ChatServer {
             target.send("SYS " + by.name() + " removed you from the private room #" + room);
         }
         systemToRoom(room, member + " was removed from the room", null);
+        presenceChanged();
         return null;
     }
 
@@ -511,6 +638,7 @@ public class ChatServer {
     }
 
     private void afterLeaving(String room, String name, PrivateRooms.Left result, String what) {
+        presenceChanged();
         if (result.roomDeleted()) {
             synchronized (histories) {
                 histories.remove(room);
@@ -569,6 +697,7 @@ public class ChatServer {
             }
         }
         NetUtil.log("Room deleted: " + room + " by " + by);
+        presenceChanged();
     }
 
     /** Accounts that are not online, with the time they were last online: {@code name:millis,...} (0 = never). */
@@ -597,6 +726,7 @@ public class ChatServer {
         if (h == null || !users.remove(h.name(), h)) return false; // removed immediately, so listings are consistent
         NetUtil.log("Kicking " + h.name() + ": " + reason);
         db.touchLastSeen(h.name());
+        presenceChanged();
         h.kick(reason);
         system(h.name() + " was removed by an admin: " + reason);
         return true;
@@ -613,7 +743,9 @@ public class ChatServer {
             for (String room : privateRooms.roomsOf(name)) {
                 afterLeaving(room, name, privateRooms.leave(room, name), "was removed (account deleted)");
             }
+            blocks.forget(name);
             kick(name, "your account was deleted by an admin");
+            presenceChanged();
         }
         return existed;
     }
@@ -644,7 +776,7 @@ public class ChatServer {
     /** Tells the others in the room that {@code from} is typing. Nothing is stored. */
     void typing(ChatUser from) {
         for (ChatUser h : users.values()) {
-            if (h != from && h.room().equals(from.room())) h.send("TYPING " + from.name());
+            if (h != from && h.room().equals(from.room()) && !blocks.isBlocked(h.name(), from.name())) h.send("TYPING " + from.name());
         }
     }
 
@@ -699,7 +831,7 @@ public class ChatServer {
     }
 
     public void start() throws Exception {
-        startDaemon(new UdpDiscoveryService(tcpPort, Protocol.HTTP_PORT), "udp-discovery");
+        startDaemon(new UdpDiscoveryService(this, tcpPort, Protocol.HTTP_PORT), "udp-discovery");
         startDaemon(new HttpDashboard(this, Protocol.HTTP_PORT), "http-dashboard");
 
         try {
@@ -721,9 +853,16 @@ public class ChatServer {
             while (true) {
                 Socket socket = serverSocket.accept();
                 totalConnections.incrementAndGet();
+                String host = socket.getInetAddress().getHostAddress();
+                if (!limits.connectionOpened(host)) { // one address may not use up all the threads
+                    NetUtil.log("Too many connections from " + host + ", refused");
+                    socket.close();
+                    continue;
+                }
                 try {
                     pool.execute(new ClientHandler(this, socket));
                 } catch (IOException e) {
+                    limits.connectionClosed(host);
                     socket.close();
                 }
             }
@@ -750,6 +889,12 @@ public class ChatServer {
             System.exit(2);
             return;
         }
+        // Ctrl+C or a normal stop: tell everybody on the network by multicast (clients then know why the connection ends)
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            if (!server.announcer.announce("The server is shutting down now. Clients will reconnect when it is back.")) {
+                NetUtil.log("Shutdown announcement could not be sent (no multicast)");
+            }
+        }, "shutdown-announcement"));
         server.start();
     }
 }

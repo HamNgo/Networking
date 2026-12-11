@@ -40,6 +40,7 @@ final class DirectMessages {
             String account = db.findAccountName(to);
             if (account == null) return ChatServer.PmResult.NO_SUCH_USER;
             if (account.equalsIgnoreCase(from.name())) return ChatServer.PmResult.SELF;
+            if (server.isBlocked(account, from.name())) return ChatServer.PmResult.BLOCKED;
             long id = db.storePrivate(from.name(), account, text, replyTo, true);
             if (id < 0) return ChatServer.PmResult.TOO_MANY_UNREAD;
             server.countMessage();
@@ -48,7 +49,6 @@ final class DirectMessages {
             ChatUser target = server.find(account);
             if (target != null) {
                 target.send(line);
-                if (target instanceof ApiSession) db.markReadId(id); // a program has it as soon as it is sent
             }
             if (!(from instanceof ApiSession)) from.send(line); // the sender's window shows it with its id
             return target != null ? ChatServer.PmResult.DELIVERED : ChatServer.PmResult.QUEUED;
@@ -120,20 +120,38 @@ final class DirectMessages {
         }
     }
 
+    /**
+     * A program confirmed events that carried stored private messages ({id of the event, id of the message, 1 if it
+     * was waiting at login}): now they are read, and the senders of the waiting ones are told.
+     */
+    void acknowledged(String user, List<long[]> events) {
+        try {
+            Map<String, Integer> perSender = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            for (long[] e : events) {
+                db.markReadId(e[1]);
+                if (e[2] == 1) {
+                    Database.PrivateMessage m = db.findPrivate(e[1]);
+                    if (m != null) perSender.merge(m.from(), 1, Integer::sum);
+                }
+            }
+            for (Map.Entry<String, Integer> e : perSender.entrySet()) {
+                ChatUser sender = server.find(e.getKey());
+                if (sender != null) sender.send("SYS " + user + " has received " + e.getValue() + " stored message(s) from you");
+            }
+        } catch (SQLException ex) {
+            NetUtil.log("Database error (confirming messages): " + ex.getMessage());
+        }
+    }
+
     /** Right after login: tell the user what arrived while they were away. */
     void deliverUnread(ChatUser user) {
         try {
             if (user instanceof ApiSession) {
                 // a program gets the waiting messages as events; the senders are told, as before
                 Map<String, Integer> perSender = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+                // They stay unread until the program confirms the events (see acknowledged), so a crash on the way loses nothing.
                 for (Database.PrivateMessage m : db.unreadFor(user.name())) {
                     user.send("OFFLINE " + m.id() + " " + m.from() + " " + m.time() + " " + m.replyTo() + " " + m.text());
-                    perSender.merge(m.from(), 1, Integer::sum);
-                }
-                db.markRead(user.name(), null);
-                for (Map.Entry<String, Integer> e : perSender.entrySet()) {
-                    ChatUser sender = server.find(e.getKey());
-                    if (sender != null) sender.send("SYS " + user.name() + " has received " + e.getValue() + " stored message(s) from you");
                 }
                 return;
             }

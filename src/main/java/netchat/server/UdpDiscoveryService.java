@@ -10,13 +10,15 @@ import java.nio.charset.StandardCharsets;
 
 /**
  * Answers UDP discovery requests so clients can find the server on the LAN
- * without knowing its IP address.
+ * without knowing its IP address, and the heartbeats of logged-in clients (same port).
  */
 public class UdpDiscoveryService implements Runnable {
+    private final ChatServer server;
     private final int tcpPort;
     private final int httpPort;
 
-    public UdpDiscoveryService(int tcpPort, int httpPort) {
+    public UdpDiscoveryService(ChatServer server, int tcpPort, int httpPort) {
+        this.server = server;
         this.tcpPort = tcpPort;
         this.httpPort = httpPort;
     }
@@ -34,6 +36,13 @@ public class UdpDiscoveryService implements Runnable {
                     byte[] reply = (Protocol.DISCOVER_REPLY + " " + tcpPort + " " + httpPort)
                             .getBytes(StandardCharsets.UTF_8);
                     socket.send(new DatagramPacket(reply, reply.length, packet.getSocketAddress()));
+                } else if (msg.startsWith(Protocol.HB_REQUEST + " ")) {
+                    // heartbeat of a logged-in client: "NETCHAT_HB <name> <key>"
+                    String[] p = msg.split(" ");
+                    if (p.length == 3 && server.heartbeat(p[1], p[2])) {
+                        byte[] ack = Protocol.HB_REPLY.getBytes(StandardCharsets.UTF_8);
+                        socket.send(new DatagramPacket(ack, ack.length, packet.getSocketAddress()));
+                    }
                 }
             }
         } catch (IOException e) {

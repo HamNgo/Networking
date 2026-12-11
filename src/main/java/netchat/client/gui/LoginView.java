@@ -253,7 +253,7 @@ final class LoginView extends StackPane {
                 };
                 ChatConnection connection = connector.open(view, text -> Platform.runLater(() -> statusLabel.setText(text)));
                 view.attach(connection);
-                view.rememberLogin(connector, password);
+                view.rememberLogin(connector);
                 connection.start();
                 connection.login(name, password, register);
                 // The answer arrives as loggedIn() or loginFailed() on the view.

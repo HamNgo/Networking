@@ -17,6 +17,9 @@ public interface ChatEvents {
     /** The server accepted the login or the new account. */
     default void loggedIn(String name) {}
 
+    /** A token for logging in again after a lost connection (kept in memory by the caller, never on disk). */
+    default void resumeToken(String token) {}
+
     /** The login or registration was refused (the server then closes the connection). */
     default void loginFailed(String reason) {}
 
@@ -115,6 +118,9 @@ public interface ChatEvents {
 
     /** Every account that is offline right now (answer to accounts()). */
     default void accounts(List<Account> offline) {}
+
+    /** The people this user has blocked (sent after login and after every change). */
+    default void blocks(List<String> names) {}
 
     /** The members of a private room and its owner (answer to members()). A public room has owner "-" and no members. */
     default void members(String room, String owner, List<String> names) {}

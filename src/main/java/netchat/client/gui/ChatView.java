@@ -22,6 +22,7 @@ import javafx.scene.control.ButtonType;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
 import javafx.scene.control.ListView;
+import javafx.scene.control.MenuButton;
 import javafx.scene.control.MenuItem;
 import javafx.scene.control.ProgressBar;
 import javafx.scene.control.ScrollPane;
@@ -79,7 +80,7 @@ import java.util.regex.Pattern;
  * calls these methods, and each one hands its work to the JavaFX thread.
  *
  * When the connection drops after a successful login it reconnects by itself (2, 4, 8, 16, then every
- * 30 seconds), logs in again with the password kept in memory only, and goes back to the room it was in.
+ * 30 seconds), logs in again with a resume token (kept in memory only, never the password), and goes back to the room it was in.
  */
 final class ChatView extends BorderPane implements ChatEvents {
     /** How to open a connection to the server. Kept by the chat screen so it can reconnect. */
@@ -133,7 +134,7 @@ final class ChatView extends BorderPane implements ChatEvents {
     private final String me;
     private ChatConnection connection;
     private Connector connector;
-    private String password;
+    private volatile String resumeToken; // from the server after logging in; lets us log in again without the password
     private Consumer<String> loginFailedHandler = reason -> { };
     private boolean connected;     // logged in on a live connection
     private boolean everLoggedIn;
@@ -180,9 +181,11 @@ final class ChatView extends BorderPane implements ChatEvents {
     private String roomOwner;        // owner of the current private room
     private final Map<String, Integer> unreadRooms = new HashMap<>(); // new messages in rooms you are not looking at
     private final Set<String> visitedRooms = new HashSet<>();
-    private final Button leaveRoomButton = new Button("Leave room");
-    private final Button deleteRoomButton = new Button("Delete room");
-    private final ToggleButton muteButton = new ToggleButton("Mute");
+    // Leave/Delete room live in the "..." menu of the header (shown only when one of them applies)
+    private final MenuItem leaveRoomItem = new MenuItem("Leave room");
+    private final MenuItem deleteRoomItem = new MenuItem("Delete room");
+    private final MenuButton roomMenu = new MenuButton();
+    private final ToggleButton muteButton = new ToggleButton();
     private final Set<String> mutedRooms = new HashSet<>(); // rooms you silenced (remembered per user name)
     private boolean mutedLoaded;
     private final Button inviteButton = new Button("+ Invite");
@@ -207,7 +210,7 @@ final class ChatView extends BorderPane implements ChatEvents {
     private final Label privateChipLabel = new Label();
     private final HBox searchBar = new HBox(8);
     private final TextField searchField = new TextField();
-    private final ToggleButton searchToggle = new ToggleButton("Search");
+    private final ToggleButton searchToggle = new ToggleButton();
     private final HBox banner = new HBox(10);
     private final Label bannerLabel = new Label();
     private final Button retryButton = new Button("Retry now");
@@ -298,13 +301,20 @@ final class ChatView extends BorderPane implements ChatEvents {
     private void updateMuteButton() {
         boolean muted = isMuted(currentRoom);
         muteButton.setSelected(muted);
-        muteButton.setText(muted ? "Muted" : "Mute");
+        muteButton.setAccessibleText(muted ? "Muted" : "Mute"); // the button shows only a bell (slashed when muted)
+        muteButton.setGraphic(icon(muted ? "icon-bell-off" : "icon-bell"));
+        muteButton.getTooltip().setText(muted ? "This room is muted: no sound, no desktop notification, no title count. Mentions of you still come through. Click to unmute."
+                : "Mute this room: no sound, no desktop notification, no title count. Mentions of you still come through.");
     }
 
-    /** What is needed to reconnect: how to reach the server and the password (kept in memory only, never saved). */
-    void rememberLogin(Connector connector, String password) {
+    /** What is needed to reconnect: how to reach the server (the password is not kept, see resumeToken). */
+    void rememberLogin(Connector connector) {
         this.connector = connector;
-        this.password = password;
+    }
+
+    @Override
+    public void resumeToken(String token) {
+        resumeToken = token;
     }
 
     /** Called when the window gains or loses the keyboard focus. */
@@ -340,6 +350,24 @@ final class ChatView extends BorderPane implements ChatEvents {
 
     // ---- building the window ----------------------------------------------
 
+    /** A small shape (drawn with CSS, so it follows the theme) used as the picture of a header button. */
+    private static Node icon(String shape) {
+        Region r = new Region();
+        r.getStyleClass().addAll("icon", shape);
+        r.setMinSize(18, 18);
+        r.setPrefSize(18, 18);
+        r.setMaxSize(18, 18);
+        return r;
+    }
+
+    /** A header button that shows only a picture; the tooltip says what it does. */
+    private static void iconButton(javafx.scene.control.ButtonBase b, String shape, String tip) {
+        b.getStyleClass().add("icon-button");
+        if (shape != null) b.setGraphic(icon(shape));
+        if (!tip.isEmpty()) b.setTooltip(new Tooltip(tip));
+        b.setAccessibleText(tip);
+    }
+
     private Node buildHeader() {
         titleLabel.setId("roomTitle");
         titleLabel.getStyleClass().add("room-title");
@@ -357,31 +385,39 @@ final class ChatView extends BorderPane implements ChatEvents {
         secure.setTooltip(new Tooltip("The connection is encrypted with TLS and checked against the pinned server certificate."));
 
         searchToggle.setId("searchToggle");
-        searchToggle.getStyleClass().add("theme-toggle");
+        iconButton(searchToggle, "icon-search", "Search the stored messages of this room or conversation (Ctrl+F)");
         searchToggle.setOnAction(e -> toggleSearch());
 
-        Button settings = new Button("Settings");
+        muteButton.setId("muteButton");
+        iconButton(muteButton, "icon-bell", "");
+        muteButton.setTooltip(new Tooltip());
+        muteButton.setOnAction(e -> setMuted(currentRoom, muteButton.isSelected()));
+
+        Button settings = new Button();
         settings.setId("settingsButton");
+        iconButton(settings, "icon-gear", "Settings");
         settings.setOnAction(e -> showSettings());
 
-        muteButton.setId("muteButton");
-        muteButton.getStyleClass().add("theme-toggle");
-        muteButton.setTooltip(new Tooltip("Silence this room: no sound, no desktop notification, no title count. Mentions of you still come through."));
-        muteButton.setOnAction(e -> setMuted(currentRoom, muteButton.isSelected()));
-        deleteRoomButton.setId("deleteRoomButton");
-        deleteRoomButton.setVisible(false);
-        deleteRoomButton.setManaged(false);
-        deleteRoomButton.setOnAction(e -> confirmDeleteRoom(currentRoom));
-        leaveRoomButton.setId("leaveRoomButton");
-        leaveRoomButton.setVisible(false);
-        leaveRoomButton.setManaged(false);
-        leaveRoomButton.setOnAction(e -> confirmLeaveRoom(currentRoom));
+        roomMenu.setId("roomMenu");
+        roomMenu.setGraphic(icon("icon-more"));
+        iconButton(roomMenu, null, "Room actions");
+        roomMenu.getItems().addAll(leaveRoomItem, deleteRoomItem);
+        leaveRoomItem.setId("leaveRoomItem");
+        deleteRoomItem.setId("deleteRoomItem");
+        leaveRoomItem.setOnAction(e -> confirmLeaveRoom(currentRoom));
+        deleteRoomItem.setOnAction(e -> confirmDeleteRoom(currentRoom));
+        leaveRoomItem.setVisible(false);
+        deleteRoomItem.setVisible(false);
+        roomMenu.setVisible(false);
+        roomMenu.setManaged(false);
 
-        Button leave = new Button("Disconnect");
+        Button leave = new Button();
         leave.setId("disconnectButton");
+        iconButton(leave, "icon-power", "Disconnect and go back to the sign-in screen");
         leave.setOnAction(e -> app.showLogin(null));
 
-        HBox header = new HBox(10, titles, spacer(), secure, searchToggle, muteButton, deleteRoomButton, leaveRoomButton, settings, leave);
+        HBox header = new HBox(4, titles, spacer(), secure, searchToggle, muteButton, settings, roomMenu, leave);
+        HBox.setMargin(secure, new Insets(0, 10, 0, 0));
         header.setAlignment(Pos.CENTER_LEFT);
         header.getStyleClass().add("header");
         return header;
@@ -1000,7 +1036,10 @@ final class ChatView extends BorderPane implements ChatEvents {
         });
         VBox folderBox = new VBox(6, folderLabel, folderPath, new HBox(8, chooseFolder, defaultFolder));
         folderBox.setPadding(new Insets(4, 0, 4, 0));
-        VBox content = new VBox(10, dark, sound, count, toastRow, reconnect, folderBox);
+        Button blockedButton = new Button("Blocked people…");
+        blockedButton.setId("blockedPeople");
+        blockedButton.setOnAction(e -> showBlocked());
+        VBox content = new VBox(10, dark, sound, count, toastRow, reconnect, folderBox, blockedButton);
         content.setPadding(new Insets(6, 0, 0, 0));
         dialog.getDialogPane().setContent(content);
         dialog.getDialogPane().getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
@@ -1095,6 +1134,7 @@ final class ChatView extends BorderPane implements ChatEvents {
         List<Item> page = new ArrayList<>();
         LocalDate day = null;
         for (SearchLine l : lines) { // oldest first, with a divider whenever the day changes
+            if (isBlocked(l.from())) continue;
             LocalDate d = dayOf(l.time());
             if (!d.equals(day)) {
                 page.add(new Item(Kind.DIVIDER, "", dayLabel(d), l.time(), false));
@@ -1221,7 +1261,7 @@ final class ChatView extends BorderPane implements ChatEvents {
             List<Item> page = withDividers(lines);
             LocalDate day = lines.isEmpty() ? null : dayOf(lines.get(lines.size() - 1).time());
             if (first) {
-                if (lines.isEmpty()) {
+                if (page.isEmpty()) {
                     page.add(new Item(Kind.SYSTEM, "", "No messages found for \"" + searchField.getText().strip() + "\"", System.currentTimeMillis(), false));
                 }
                 if (more) page.add(0, new Item(Kind.LOADMORE, "", "", 0, false));
@@ -1243,11 +1283,123 @@ final class ChatView extends BorderPane implements ChatEvents {
         });
     }
 
+    // ---- marking the searched text in the results -----------------------------------
+
+    /** A text folded for comparing (lower case, no accents, "đ" as "d"), with the position in the original for every character. */
+    private record Folded(String text, int[] origin) {}
+
+    private static Folded fold(String s) {
+        StringBuilder sb = new StringBuilder();
+        int[] origin = new int[s.length() * 3 + 3];
+        for (int i = 0; i < s.length(); i++) {
+            String piece = java.text.Normalizer.normalize(s.substring(i, i + 1), java.text.Normalizer.Form.NFD)
+                    .replaceAll("\\p{M}+", "").replace('đ', 'd').replace('Đ', 'D').toLowerCase(Locale.ROOT);
+            for (int k = 0; k < piece.length(); k++) {
+                if (sb.length() >= origin.length) break;
+                origin[sb.length()] = i;
+                sb.append(piece.charAt(k));
+            }
+        }
+        return new Folded(sb.toString(), origin);
+    }
+
+    /** The parts of {@code text} that match what is typed in the search box (ignoring case and accents), while results are shown. */
+    private List<int[]> hitRanges(String text) {
+        List<int[]> hits = new ArrayList<>();
+        if (!showingResults || jumpMode || !searchToggle.isSelected()) return hits;
+        String needle = fold(searchField.getText().strip()).text();
+        if (needle.isEmpty()) return hits;
+        Folded f = fold(text);
+        int at = 0;
+        while ((at = f.text().indexOf(needle, at)) >= 0) {
+            int from = f.origin()[at];
+            int to = f.origin()[at + needle.length() - 1] + 1;
+            hits.add(new int[] {from, to});
+            at += needle.length();
+        }
+        return hits;
+    }
+
+    private int refreshTicks;
+
+    // ---- blocked people ---------------------------------------------------------
+
+    private final Set<String> blocked = new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+
+    private boolean isBlocked(String name) {
+        return name != null && blocked.contains(name);
+    }
+
+    @Override
+    public void blocks(List<String> names) {
+        Platform.runLater(() -> {
+            boolean grew = !blocked.containsAll(names);
+            blocked.clear();
+            blocked.addAll(names);
+            if (grew) { // somebody was just blocked: their messages disappear from what is shown
+                items.removeIf(i -> isBubble(i.kind()) && isBlocked(i.author()));
+                stash.removeIf(i -> isBubble(i.kind()) && isBlocked(i.author()));
+                results.removeIf(i -> isBubble(i.kind()) && isBlocked(i.author()));
+                lastDay = null;
+            }
+            userList.refresh();
+            offlineList.refresh();
+            chatList.refresh();
+        });
+    }
+
+    private void block(String name) {
+        if (connection != null && connected) connection.block(name);
+    }
+
+    private void unblock(String name) {
+        if (connection != null && connected) connection.unblock(name);
+    }
+
+    private void confirmBlock(String name) {
+        Alert alert = new Alert(Alert.AlertType.CONFIRMATION, name + " will not be able to send you private messages or files, and you will not see "
+                + "their messages (also the older ones). They are not told. You can undo it in Settings > Blocked people.", ButtonType.OK, ButtonType.CANCEL);
+        alert.setHeaderText("Block " + name + "?");
+        themed(alert);
+        alert.showAndWait().filter(b -> b == ButtonType.OK).ifPresent(b -> block(name));
+    }
+
+    /** The list of blocked people, with a button to unblock. */
+    private void showBlocked() {
+        Dialog<ButtonType> dialog = new Dialog<>();
+        dialog.setTitle("Blocked people");
+        dialog.setHeaderText("You do not get messages, private messages or file offers from these people");
+        themed(dialog);
+        ListView<String> list = new ListView<>(FXCollections.observableArrayList(blocked));
+        list.setId("blockedList");
+        list.setPrefSize(300, 200);
+        Button unblockButton = new Button("Unblock");
+        unblockButton.setId("unblockButton");
+        unblockButton.disableProperty().bind(list.getSelectionModel().selectedItemProperty().isNull());
+        unblockButton.setOnAction(e -> {
+            String who = list.getSelectionModel().getSelectedItem();
+            if (who == null) return;
+            unblock(who);
+            list.getItems().remove(who);
+        });
+        Label note = new Label(blocked.isEmpty() ? "Nobody is blocked. Right-click a person or a message to block someone."
+                : "Their older messages come back when you open the room or conversation again.");
+        note.getStyleClass().add("login-subheading");
+        note.setWrapText(true);
+        note.setMaxWidth(300);
+        dialog.getDialogPane().setContent(new VBox(8, list, unblockButton, note));
+        dialog.getDialogPane().getButtonTypes().add(ButtonType.CLOSE);
+        dialog.showAndWait();
+    }
+
+    /** Called every 3 seconds. The server pushes the lists when they change (WATCH), so they are only asked for now and then. */
     private void refreshLists() {
         if (connection == null || !connected || finished) return;
-        connection.presence();
-        connection.rooms();
-        connection.accounts();
+        if (refreshTicks++ % 5 == 0) { // safety net: every 15 seconds
+            connection.presence();
+            connection.rooms();
+            connection.accounts();
+        }
         if (members != null) connection.members(currentRoom); // the member list and the owner can change
         long now = System.currentTimeMillis();
         if (typingUntil.values().removeIf(until -> until < now)) updateTypingBar();
@@ -1415,12 +1567,12 @@ final class ChatView extends BorderPane implements ChatEvents {
     /** Shows the buttons that only make sense in a private room. */
     private void updateRoomActions() {
         boolean priv = members != null;
-        leaveRoomButton.setVisible(priv);
-        leaveRoomButton.setManaged(priv);
+        leaveRoomItem.setVisible(priv);
         updateMuteButton();
         boolean canDelete = !currentRoom.equals(LOBBY) && ownsRoom(currentRoom);
-        deleteRoomButton.setVisible(canDelete);
-        deleteRoomButton.setManaged(canDelete);
+        deleteRoomItem.setVisible(canDelete);
+        roomMenu.setVisible(priv || canDelete); // nothing to put in the menu: no button
+        roomMenu.setManaged(priv || canDelete);
         boolean owner = priv && iAmOwner();
         inviteButton.setVisible(owner);
         inviteButton.setManaged(owner);
@@ -1511,6 +1663,11 @@ final class ChatView extends BorderPane implements ChatEvents {
                     delete.setOnAction(e -> confirmDeleteMessage(item));
                     menu.getItems().addAll(1, List.of(edit, delete));
                 }
+            }
+            if (item.kind() == Kind.OTHER || item.kind() == Kind.PRIVATE_IN) {
+                MenuItem blockItem = new MenuItem("Block " + item.author() + "…");
+                blockItem.setOnAction(e -> confirmBlock(item.author()));
+                menu.getItems().add(blockItem);
             }
             setContextMenu(menu);
         }
@@ -1635,31 +1792,56 @@ final class ChatView extends BorderPane implements ChatEvents {
             return row;
         }
 
-        /** The text of a message. Web addresses in it become links. */
+        /** The text of a message. Web addresses in it become links; while search results are shown the found text is marked. */
         private Node body(String text) {
+            List<int[]> links = new ArrayList<>();
             Matcher m = URL.matcher(text);
-            if (!m.find()) {
+            while (m.find()) links.add(new int[] {m.start(), m.start() + trimUrl(m.group()).length()});
+            List<int[]> hits = hitRanges(text);
+            if (links.isEmpty() && hits.isEmpty()) {
                 Label body = new Label(text);
                 body.setWrapText(true);
                 body.getStyleClass().add("msg-body");
                 return body;
             }
+            // cut the text wherever a link or a marked part starts or ends
+            java.util.TreeSet<Integer> cuts = new java.util.TreeSet<>(List.of(0, text.length()));
+            for (int[] r : links) { cuts.add(r[0]); cuts.add(r[1]); }
+            for (int[] r : hits) { cuts.add(r[0]); cuts.add(r[1]); }
             TextFlow flow = new TextFlow();
             flow.getStyleClass().add("msg-flow");
-            int pos = 0;
-            m.reset();
-            while (m.find()) {
-                String url = trimUrl(m.group());
-                if (m.start() > pos) flow.getChildren().add(plain(text.substring(pos, m.start())));
-                Text link = plain(url);
-                link.getStyleClass().add("msg-link");
-                link.setCursor(Cursor.HAND);
-                link.setOnMouseClicked(e -> app.open(url));
-                flow.getChildren().add(link);
-                pos = m.start() + url.length();
+            Integer[] points = cuts.toArray(new Integer[0]);
+            for (int i = 0; i + 1 < points.length; i++) {
+                int from = points[i], to = points[i + 1];
+                String part = text.substring(from, to);
+                int[] link = rangeAt(links, from);
+                boolean hit = rangeAt(hits, from) != null;
+                if (link != null) {
+                    String url = text.substring(link[0], link[1]);
+                    Text t = plain(part);
+                    t.getStyleClass().add("msg-link");
+                    if (hit) t.getStyleClass().add("search-hit-text");
+                    t.setCursor(Cursor.HAND);
+                    t.setOnMouseClicked(e -> app.open(url));
+                    flow.getChildren().add(t);
+                } else if (hit && part.length() <= 40) {
+                    Label mark = new Label(part); // a label has a background; the text is part of the line
+                    mark.getStyleClass().addAll("search-hit", "msg-body");
+                    flow.getChildren().add(mark);
+                } else if (hit) {
+                    Text t = plain(part);
+                    t.getStyleClass().add("search-hit-text");
+                    flow.getChildren().add(t);
+                } else {
+                    flow.getChildren().add(plain(part));
+                }
             }
-            if (pos < text.length()) flow.getChildren().add(plain(text.substring(pos)));
             return flow;
+        }
+
+        private int[] rangeAt(List<int[]> ranges, int pos) {
+            for (int[] r : ranges) if (pos >= r[0] && pos < r[1]) return r;
+            return null;
         }
 
         private Text plain(String s) {
@@ -1796,6 +1978,12 @@ final class ChatView extends BorderPane implements ChatEvents {
                     menu.getItems().add(file);
                 }
             }
+            MenuItem blockItem = new MenuItem(isBlocked(name) ? "Unblock " + name : "Block " + name + "…");
+            blockItem.setOnAction(e -> {
+                if (isBlocked(name)) unblock(name);
+                else confirmBlock(name);
+            });
+            menu.getItems().add(blockItem);
             if (iAmOwner() && members.contains(name.toLowerCase(Locale.ROOT))) {
                 MenuItem remove = new MenuItem("Remove from this room…");
                 remove.setOnAction(e -> confirmRemove(name));
@@ -2040,6 +2228,11 @@ final class ChatView extends BorderPane implements ChatEvents {
 
     private void attemptReconnect() {
         if (finished || connector == null) return;
+        if (resumeToken == null) { // nothing to log in with: the password is not kept
+            finished = true;
+            app.showLogin("Connection lost. Please sign in again.");
+            return;
+        }
         bannerLabel.setText("Reconnecting…");
         retryButton.setDisable(true);
         Thread worker = new Thread(() -> {
@@ -2051,7 +2244,7 @@ final class ChatView extends BorderPane implements ChatEvents {
                 }
                 attach(c);
                 c.start();
-                c.login(me, password, false);
+                c.resume(me, resumeToken);
                 // The answer arrives as loggedIn() or loginFailed().
             } catch (Exception e) {
                 Platform.runLater(this::scheduleReconnect);
@@ -2098,6 +2291,8 @@ final class ChatView extends BorderPane implements ChatEvents {
             } else {
                 addSystem("Connected as " + name + (connection != null ? " · " + connection.protocol() : ""));
             }
+            refreshTicks = 0;
+            if (connection != null) connection.watchLists(); // from now on the server tells us when the lists change
             refreshLists();
             refresh.play();
             input.requestFocus();
@@ -2135,6 +2330,7 @@ final class ChatView extends BorderPane implements ChatEvents {
         boolean mine = from.equalsIgnoreCase(me);
         boolean mentioned = !mine && mention.matcher(text).find();
         Platform.runLater(() -> {
+            if (isBlocked(from)) return;
             if (typingUntil.remove(from) != null) updateTypingBar();
             add(new Item(mine ? Kind.MINE : Kind.OTHER, from, text, now, false, null, mentioned, id, replyTo, false));
             if (!mine && (mentioned || !isMuted(currentRoom))) {
@@ -2145,8 +2341,8 @@ final class ChatView extends BorderPane implements ChatEvents {
 
     @Override
     public void history(long id, String from, long replyTo, boolean edited, long time, String text) {
-        Platform.runLater(() -> add(new Item(from.equalsIgnoreCase(me) ? Kind.MINE : Kind.OTHER, from, text, time, true, null, false,
-                id, replyTo, edited)));
+        Platform.runLater(() -> { if (!isBlocked(from)) add(new Item(from.equalsIgnoreCase(me) ? Kind.MINE : Kind.OTHER, from, text, time, true, null, false,
+                id, replyTo, edited)); });
     }
 
     @Override
@@ -2168,6 +2364,7 @@ final class ChatView extends BorderPane implements ChatEvents {
             java.util.Set<Long> loaded = new java.util.HashSet<>();
             for (RoomLine l : lines) {
                 loaded.add(l.id());
+                if (isBlocked(l.from())) continue;
                 older.add(new Item(l.from().equalsIgnoreCase(me) ? Kind.MINE : Kind.OTHER, l.from(), l.text(), l.time(), true, null, false,
                         l.id(), l.replyTo(), l.edited()));
             }
@@ -2223,6 +2420,7 @@ final class ChatView extends BorderPane implements ChatEvents {
         boolean mine = from.equalsIgnoreCase(me);
         String peer = mine ? to : from;
         Platform.runLater(() -> {
+            if (!mine && isBlocked(from)) return;
             boolean viewing = peer.equalsIgnoreCase(privateTarget);
             if (viewing) {
                 add(new Item(mine ? Kind.PRIVATE_OUT : Kind.PRIVATE_IN, from, text, time, false, null, false, id, replyTo, false, peer));
@@ -2288,6 +2486,7 @@ final class ChatView extends BorderPane implements ChatEvents {
             java.util.Set<Long> loaded = new java.util.HashSet<>();
             for (PrivateLine l : lines) {
                 loaded.add(l.id());
+                if (isBlocked(l.from())) continue;
                 boolean own = l.from().equalsIgnoreCase(me);
                 all.add(new Item(own ? Kind.PRIVATE_OUT : Kind.PRIVATE_IN, l.from(), l.text(), l.time(), false, null, false,
                         l.id(), l.replyTo(), l.edited(), peer));
@@ -2415,7 +2614,7 @@ final class ChatView extends BorderPane implements ChatEvents {
     @Override
     public void typing(String name) {
         Platform.runLater(() -> {
-            if (name.equalsIgnoreCase(me)) return;
+            if (name.equalsIgnoreCase(me) || isBlocked(name)) return;
             typingUntil.put(name, System.currentTimeMillis() + 5000);
             updateTypingBar();
         });

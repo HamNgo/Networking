@@ -20,6 +20,12 @@ public interface AdminService extends Remote {
     /** Sends a server-wide announcement (UDP multicast, with TCP fallback). */
     void broadcast(String text) throws RemoteException;
 
+    /**
+     * Changes the admin password (at least 8 characters) without restarting the server. The old password is
+     * checked again. Fails when the password comes from the NETCHAT_ADMIN_PASSWORD environment variable.
+     */
+    void changePassword(String oldPassword, String newPassword) throws RemoteException, AuthException;
+
     String stats() throws RemoteException;
 
     /** Ends this admin session. */

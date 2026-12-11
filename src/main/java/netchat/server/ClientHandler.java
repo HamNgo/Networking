@@ -12,6 +12,8 @@ import java.io.PrintWriter;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.sql.SQLException;
 
 /**
@@ -29,6 +31,7 @@ import java.sql.SQLException;
  */
 public class ClientHandler implements Runnable, ChatUser {
     private static final int MAX_FAILED_LOGINS = 5;
+    private static final int LOGIN_TIMEOUT_MILLIS = TcpLimits.intProperty("netchat.tcp.loginTimeoutSeconds", 60) * 1000;
 
     private final ChatServer server;
     private final Socket socket;
@@ -38,12 +41,41 @@ public class ClientHandler implements Runnable, ChatUser {
     private volatile String room = ChatServer.LOBBY;
     private long lastTyping;
     private int failedLogins;
+    private final String host;
+    private static final java.util.Set<String> WRITES = java.util.Set.of("MSG", "REPLY", "EDIT", "DELETE", "PM", "PMREPLY", "BLOCK", "UNBLOCK",
+            "PMEDIT", "PMDELETE", "PRIVATE", "INVITE", "REMOVE", "DELROOM", "LEAVEROOM", "JOIN", "LEAVE", "SENDFILE");
+    // after login: at most this many commands (writes: messages, rooms...) in any 10 seconds, file data excepted
+    private final RateWindow commands = new RateWindow(TcpLimits.intProperty("netchat.tcp.commands", 100), 10_000);
+    private final RateWindow writes = new RateWindow(TcpLimits.intProperty("netchat.tcp.messages", 40), 10_000);
+    private int refused;
+    // heartbeat (UDP, see UdpDiscoveryService): the key is sent to this user after login; 0 = no heartbeat received yet
+    private volatile String heartbeatKey;
+    private volatile long lastHeartbeat;
+    private volatile boolean watching; // wants PRESENCE/ROOMS/ACCOUNTS pushed when they change (WATCH on)
+    private long lastSlowDown;
+    private volatile String resumeToken; // of this session, ended by QUIT
+
+    /**
+     * Everything the server sends to this user waits in this queue; a writer thread of its own writes it to the
+     * socket. A user who stops reading therefore only fills their own queue and never blocks the threads of the
+     * people who write to them. A user whose queue is too full is disconnected.
+     */
+    private final LinkedBlockingQueue<String> queue = new LinkedBlockingQueue<>();
+    private final AtomicInteger queuedChars = new AtomicInteger();
+    private static final String CLOSE = new String("close marker"); // compared by identity
+    static final int MAX_QUEUED_CHARS = 2_000_000; // about 2 MB of waiting lines
+    private static final long RELAY_WAIT_MILLIS = 15_000;
+    private volatile boolean closing;
+    private final Thread writer = new Thread(this::writeLoop, "writer");
 
     public ClientHandler(ChatServer server, Socket socket) throws IOException {
         this.server = server;
         this.socket = socket;
+        this.host = socket.getInetAddress().getHostAddress();
         this.in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
         this.out = new PrintWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8));
+        writer.setDaemon(true);
+        socket.setKeepAlive(true); // a dead connection is noticed by the system after a while
     }
 
     public String name() {
@@ -66,18 +98,132 @@ public class ClientHandler implements Runnable, ChatUser {
         this.room = room;
     }
 
-    /** Thread-safe: many threads may send to the same client. */
+    /** Thread-safe and never blocks: the line is queued; a user who is too far behind is disconnected. */
     public void send(String line) {
-        synchronized (out) {
-            out.print(line + "\n");
-            out.flush();
+        if (closing) return;
+        int size = line.length() + 1;
+        if (queuedChars.get() + size > MAX_QUEUED_CHARS) {
+            dropSlowClient();
+            return;
         }
+        queuedChars.addAndGet(size);
+        queue.add(line);
+    }
+
+    /**
+     * For a stream of data that someone else produces (file relay): waits for room in the queue instead of
+     * disconnecting at once, so a fast sender slows down to the speed of the receiver. A receiver that does not
+     * move at all for a while is disconnected.
+     */
+    void sendWaiting(String line) {
+        long deadline = System.currentTimeMillis() + RELAY_WAIT_MILLIS;
+        while (!closing && queuedChars.get() > MAX_QUEUED_CHARS / 2 && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(5);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        send(line);
+    }
+
+    boolean watching() {
+        return watching;
+    }
+
+    /** A heartbeat with this key arrived. False when the key is wrong. */
+    boolean heartbeat(String key) {
+        String expected = heartbeatKey;
+        if (expected == null || !java.security.MessageDigest.isEqual(
+                expected.getBytes(java.nio.charset.StandardCharsets.UTF_8), key.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+            return false;
+        }
+        lastHeartbeat = System.currentTimeMillis();
+        return true;
+    }
+
+    /** True when heartbeats came before but nothing for {@code timeout} milliseconds. */
+    boolean heartbeatExpired(long now, long timeout) {
+        long last = lastHeartbeat;
+        return last > 0 && now - last > timeout && !closing;
+    }
+
+    /** No heartbeat for too long: the connection is dead even though TCP has not noticed yet. */
+    void connectionLost() {
+        if (closing) return;
+        NetUtil.log("No heartbeat from " + name + ", connection considered dead, disconnecting");
+        drop();
+    }
+
+    private void dropSlowClient() {
+        if (closing) return;
+        NetUtil.log("Too slow to keep up, disconnecting " + (name != null ? name : socket.getRemoteSocketAddress()));
+        drop();
+    }
+
+    private void drop() {
+        if (closing) return;
+        closing = true;
+        queue.clear();
+        // Closing a TLS socket whose send buffer is full can block (it wants to send close_notify), and this method
+        // runs on the thread of whoever wrote to the slow user, so it is done on a thread of its own, as an abortive
+        // close (RST). The user is taken off the list at once.
+        if (name != null) server.unregister(name, this);
+        Thread t = new Thread(() -> {
+            try {
+                socket.setSoLinger(true, 0);
+            } catch (IOException ignored) {
+            }
+            close();
+        }, "drop-slow");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** Writes the queued lines to the socket (own thread). */
+    private void writeLoop() {
+        try {
+            while (true) {
+                String line = queue.take();
+                if (line == CLOSE) {
+                    out.flush(); // what was written last still has to leave
+                    break;
+                }
+                out.print(line + "\n");
+                queuedChars.addAndGet(-(line.length() + 1));
+                if (queue.isEmpty() && (out.checkError() || flushFailed())) break;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        closing = true;
+        close();
+    }
+
+    private boolean flushFailed() {
+        out.flush();
+        return out.checkError();
     }
 
     @Override
     public void kick(String reason) {
         send("KICKED " + reason);
-        close();
+        finishLater();
+    }
+
+    /** Sends what is still queued, then closes; the socket is closed anyway after a few seconds. */
+    private void finishLater() {
+        queue.add(CLOSE);
+        Thread t = new Thread(() -> {
+            try {
+                writer.join(3000);
+            } catch (InterruptedException ignored) {
+            }
+            close();
+        }, "closer");
+        t.setDaemon(true);
+        t.start();
     }
 
     private void close() {
@@ -91,12 +237,12 @@ public class ClientHandler implements Runnable, ChatUser {
     public void run() {
         String remote = String.valueOf(socket.getRemoteSocketAddress());
         NetUtil.log("Connection from " + remote);
+        writer.start();
         if (socket instanceof SSLSocket tls) {
             // Do the TLS handshake here (not in accept) so a slow or non-TLS client cannot block the server.
             try {
                 tls.setSoTimeout(10_000);
                 tls.startHandshake();
-                tls.setSoTimeout(0);
             } catch (IOException e) {
                 NetUtil.log("TLS handshake failed from " + remote + ": " + e.getMessage());
                 close();
@@ -104,16 +250,26 @@ public class ClientHandler implements Runnable, ChatUser {
             }
         }
         try {
+            // somebody who connects and never logs in may not keep a thread for ever
+            socket.setSoTimeout(LOGIN_TIMEOUT_MILLIS);
             String line;
             while ((line = in.readLine()) != null) {
                 if (line.length() > Protocol.MAX_LINE) line = line.substring(0, Protocol.MAX_LINE);
                 if (!handle(line)) break;
             }
+        } catch (java.net.SocketTimeoutException e) {
+            if (name == null) send("ERR Login timeout");
         } catch (IOException e) {
             // connection dropped or closed by kick
         } finally {
+            server.limits().connectionClosed(host);
             server.files().cancelAllFor(this); // by connection, so a quick re-login is never affected
             if (name != null) server.unregister(name, this);
+            queue.add(CLOSE); // let the writer finish what is queued (for example BYE), but not for long
+            try {
+                writer.join(2000);
+            } catch (InterruptedException ignored) {
+            }
             close();
             NetUtil.log("Disconnected " + remote + (name != null ? " (" + name + ")" : ""));
         }
@@ -133,7 +289,7 @@ public class ClientHandler implements Runnable, ChatUser {
                     send("BYE");
                     return false;
                 }
-                case "LOGIN", "REGISTER" -> {
+                case "LOGIN", "REGISTER", "RESUME" -> {
                     return authenticate(cmd, rest);
                 }
                 default -> {
@@ -142,6 +298,8 @@ public class ClientHandler implements Runnable, ChatUser {
                 }
             }
         }
+
+        if (!cmd.startsWith("FILE_") && !cmd.equals("QUIT") && !withinLimits(cmd)) return refused < MAX_REFUSED;
 
         switch (cmd) {
             case "MSG" -> {
@@ -304,6 +462,13 @@ public class ClientHandler implements Runnable, ChatUser {
                 }
             }
             case "PRESENCE" -> send("PRESENCE " + server.presenceLine(name));
+            case "BLOCK" -> reply(rest.isEmpty() ? "Usage: BLOCK <user>" : server.block(this, rest));
+            case "UNBLOCK" -> reply(rest.isEmpty() ? "Usage: UNBLOCK <user>" : server.unblock(this, rest));
+            case "BLOCKS" -> send(server.blocksLine(name));
+            case "WATCH" -> { // WATCH on | off: the server pushes PRESENCE, ROOMS and ACCOUNTS when they change
+                watching = !rest.equalsIgnoreCase("off");
+                if (watching) server.presenceChanged();
+            }
             case "ACCOUNTS" -> send("ACCOUNTS " + server.accountsLine());
             case "PRIVATE" -> reply(rest.isEmpty() ? "Usage: PRIVATE <room>" : server.createPrivateRoom(this, rest));
             case "INVITE", "REMOVE" -> {
@@ -352,13 +517,25 @@ public class ClientHandler implements Runnable, ChatUser {
             case "FILE_DONE" -> server.files().done(this, rest);
             case "FILE_CANCEL" -> server.files().cancelByUser(this, rest);
             case "QUIT" -> {
+                endSessionToken();
                 send("BYE");
                 return false;
             }
-            case "LOGIN", "REGISTER" -> send("ERR Already logged in");
+            case "LOGIN", "REGISTER", "RESUME" -> send("ERR Already logged in");
             default -> send("ERR Unknown command: " + cmd);
         }
         return true;
+    }
+
+    private void endSessionToken() {
+        String token = resumeToken;
+        if (token == null) return;
+        resumeToken = null;
+        try {
+            server.endSession(token);
+        } catch (SQLException e) {
+            NetUtil.log("Database error: " + e.getMessage());
+        }
     }
 
     private static long parseId(String s) {
@@ -379,8 +556,31 @@ public class ClientHandler implements Runnable, ChatUser {
             case SELF -> send("ERR You cannot send a private message to yourself");
             case TOO_MANY_UNREAD -> send("ERR " + (to == null ? "That person" : to) + " has " + Database.MAX_UNREAD_PER_PAIR
                     + " unread messages from you already. Wait until they have read them");
+            case BLOCKED -> send("ERR " + (to == null ? "That person" : to) + " is not accepting messages from you");
             case ERROR -> send("ERR Server error, try again later");
         }
+    }
+
+    private static final int MAX_REFUSED = 300;
+
+    /** False when the user sends too much (flooding). One error line per second; somebody who keeps going is disconnected. */
+    private boolean withinLimits(String cmd) {
+        boolean ok = commands.tryAcquire("c") && (!WRITES.contains(cmd) || writes.tryAcquire("w"));
+        if (ok) {
+            refused = 0;
+            return true;
+        }
+        long now = System.currentTimeMillis();
+        if (++refused >= MAX_REFUSED) {
+            NetUtil.log("Flooding from " + name + " (" + host + "), disconnected");
+            send("ERR You are sending far too much. Disconnected");
+            return false;
+        }
+        if (now - lastSlowDown >= 1000) {
+            lastSlowDown = now;
+            send("ERR Slow down: too many commands in a short time");
+        }
+        return false;
     }
 
     /** Sends an error line when a command failed (error is not null). */
@@ -392,11 +592,21 @@ public class ClientHandler implements Runnable, ChatUser {
     private boolean authenticate(String cmd, String rest) {
         int i = rest.indexOf(' ');
         if (i < 0) {
-            send("ERR Usage: " + cmd + " <name> <password>");
+            send("ERR Usage: " + cmd + " <name> <" + (cmd.equals("RESUME") ? "token" : "password") + ">");
             return true;
         }
         String user = rest.substring(0, i);
         String password = rest.substring(i + 1);
+
+        long blocked = server.limits().blockedSeconds(host);
+        if (blocked > 0) {
+            send("ERR Too many wrong passwords from your address. Try again in " + blocked + " seconds");
+            return false;
+        }
+        if (!server.limits().attemptAllowed(host, cmd.equals("REGISTER"))) {
+            send("ERR Too many sign-in attempts from your address. Wait a little and try again");
+            return false;
+        }
 
         try {
             String account;
@@ -412,9 +622,22 @@ public class ClientHandler implements Runnable, ChatUser {
                     return true;
                 }
                 NetUtil.log("New account: " + account);
+            } else if (cmd.equals("RESUME")) {
+                account = server.resume(user, password.strip());
+                if (account == null) {
+                    server.limits().recordFailure(host);
+                    if (++failedLogins >= MAX_FAILED_LOGINS) {
+                        send("ERR Too many failed attempts");
+                        return false;
+                    }
+                    send("ERR Your session has expired. Please sign in again");
+                    return true;
+                }
+                resumeToken = password.strip();
             } else {
                 account = server.authenticate(user, password);
                 if (account == null) {
+                    server.limits().recordFailure(host);
                     if (++failedLogins >= MAX_FAILED_LOGINS) {
                         send("ERR Too many failed attempts");
                         return false;
@@ -429,7 +652,18 @@ public class ClientHandler implements Runnable, ChatUser {
                 return true;
             }
             name = account;
+            try {
+                socket.setSoTimeout(0);
+            } catch (java.net.SocketException ignored) {
+            }
             send("OK " + name);
+            if (resumeToken == null) resumeToken = server.issueResumeToken(account);
+            send("TOKEN " + resumeToken); // the client keeps it in memory to log in again after a lost connection
+            byte[] keyBytes = new byte[16];
+            new java.security.SecureRandom().nextBytes(keyBytes);
+            heartbeatKey = java.util.HexFormat.of().formatHex(keyBytes);
+            send("HEARTBEAT " + heartbeatKey); // the client now sends UDP heartbeats with this key
+            send(server.blocksLine(name));
             server.sendHistory(this, room);
             server.deliverOffline(this); // private messages that arrived while the user was away
             server.systemToRoom(room, name + " joined the chat", this);

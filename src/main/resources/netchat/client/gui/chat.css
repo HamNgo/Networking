@@ -244,6 +244,10 @@
 .msg-text { -fx-fill: -nc-text; -fx-font-size: 14px; }
 .bubble-mine .msg-text { -fx-fill: white; }
 .msg-link { -fx-fill: -nc-accent; -fx-underline: true; }
+/* the found text in search results */
+.search-hit { -fx-background-color: #ffe27a; -fx-text-fill: #1c2033; -fx-background-radius: 3; -fx-padding: 0 1 0 1; }
+.search-hit-text { -fx-font-weight: bold; }
+.root.dark .search-hit { -fx-background-color: #d9b93a; -fx-text-fill: #14172a; }
 .bubble-mine .msg-link { -fx-fill: white; }
 .bubble-private .msg-link { -fx-fill: -nc-accent-dark; }
 .day-label { -fx-text-fill: -nc-muted; -fx-font-size: 11px; -fx-font-weight: bold; }
@@ -357,3 +361,30 @@
 /* the message a clicked reply quote points to stays lit for one second */
 .chat-list .list-cell.flash, .chat-list .list-cell.flash:hover { -fx-background-color: rgba(86, 109, 240, 0.20); }
 .root.dark .chat-list .list-cell.flash, .root.dark .chat-list .list-cell.flash:hover { -fx-background-color: rgba(120, 140, 255, 0.28); }
+
+/* ---- icon buttons in the header (Material-style shapes, drawn from CSS so they follow the theme) ---- */
+.icon { -fx-background-color: -nc-muted; -fx-scale-shape: true; -fx-min-width: 18; -fx-min-height: 18; }
+.icon-search { -fx-shape: "M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"; }
+.icon-bell { -fx-shape: "M12 22c1.1 0 2-.9 2-2h-4c0 1.1.89 2 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"; }
+.icon-bell-off { -fx-shape: "M20 18.69L7.84 6.14 5.27 3.49 4 4.76l2.8 2.8v.01c-.52.99-.8 2.16-.8 3.42v5l-2 2v1h13.73l2 2L21 19.72l-1-1.03zM12 22c1.11 0 2-.89 2-2h-4c0 1.11.89 2 2 2zm6-7.32V11c0-3.08-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68c-.15.03-.29.08-.42.12-.1.03-.2.07-.3.11h-.01c-.01 0-.01 0-.02.01-.23.09-.46.2-.68.31 0 0-.01 0-.01.01L18 14.68z"; }
+.icon-gear { -fx-shape: "M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"; }
+.icon-more { -fx-shape: "M6 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm12 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-6 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"; }
+.icon-power { -fx-shape: "M13 3h-2v10h2V3zm4.83 2.17l-1.42 1.42C17.99 7.86 19 9.81 19 12c0 3.87-3.13 7-7 7s-7-3.13-7-7c0-2.19 1.01-4.14 2.58-5.42L6.17 5.17C4.23 6.82 3 9.26 3 12c0 4.97 4.03 9 9 9s9-4.03 9-9c0-2.74-1.23-5.18-3.17-6.83z"; }
+
+.header .icon-button, .header .menu-button.icon-button {
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+    -fx-background-radius: 8;
+    -fx-padding: 7;
+    -fx-cursor: hand;
+}
+.header .icon-button:hover { -fx-background-color: -nc-surface-2; }
+.header .icon-button:hover .icon { -fx-background-color: -nc-text; }
+.header .toggle-button.icon-button:selected { -fx-background-color: -nc-surface-2; }
+.header .toggle-button.icon-button:selected .icon { -fx-background-color: -nc-accent; }
+.header #disconnectButton:hover .icon { -fx-background-color: -nc-error; }
+.header .menu-button.icon-button .arrow-button { -fx-padding: 0; -fx-background-color: transparent; }
+.header .menu-button.icon-button .arrow { -fx-padding: 0; -fx-shape: null; -fx-background-color: transparent; }
+.header .menu-button.icon-button .label { -fx-padding: 0; }
+/* the three dots are wide and short: keep their own proportions instead of stretching to the square */
+.icon-more { -fx-scale-shape: false; -fx-position-shape: true; }

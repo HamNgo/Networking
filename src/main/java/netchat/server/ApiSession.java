@@ -172,7 +172,8 @@ final class ApiSession implements ChatUser {
                 ids.removeFirst();
                 missed++;
             }
-            ids.addLast(new long[]{id});
+            boolean stored = "private".equals(e.get("type")) && e.get("messageId") instanceof Long;
+            ids.addLast(new long[]{id, stored ? (Long) e.get("messageId") : 0, Boolean.TRUE.equals(e.get("offline")) ? 1 : 0});
             texts.addLast(Json.write(e));
             lock.notifyAll();
         }
@@ -184,11 +185,19 @@ final class ApiSession implements ChatUser {
      * events again, so a lost answer loses nothing.
      */
     Poll poll(long after, long waitMs) throws InterruptedException {
+        List<long[]> acknowledged = new ArrayList<>(); // stored private messages the program has now confirmed
+        Poll result = pollLocked(after, waitMs, acknowledged);
+        if (!acknowledged.isEmpty()) owner.privateAcknowledged(name, acknowledged);
+        return result;
+    }
+
+    private Poll pollLocked(long after, long waitMs, List<long[]> acknowledged) throws InterruptedException {
         synchronized (lock) {
             long generation = ++pollGeneration;
             lock.notifyAll(); // an older poll of this session returns now
             while (!ids.isEmpty() && ids.peekFirst()[0] <= after) {
-                ids.removeFirst();
+                long[] gone = ids.removeFirst();
+                if (gone[1] > 0) acknowledged.add(gone);
                 texts.removeFirst();
             }
             long deadline = System.currentTimeMillis() + waitMs;
